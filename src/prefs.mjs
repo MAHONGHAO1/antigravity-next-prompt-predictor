@@ -32,21 +32,38 @@ export const DEFAULT_QUICK_PHRASES = [
   },
 ];
 
-const LEGACY_V03_LABELS = [
-  "继续",
-  "Review 改动",
-  "跑测试贴结果",
-  "说人话讲重点",
-  "只改这处别加戏",
-  "核对并 commit",
+const LEGACY_V03_QUICK_PHRASES = [
+  { label: "继续", text: "继续" },
+  {
+    label: "Review 改动",
+    text: "把刚才的改动自己 review 一遍，看看有没有边界问题或漏掉的地方。",
+  },
+  {
+    label: "跑测试贴结果",
+    text: "本机实测跑一遍测试，把真实输出贴出来看一下。",
+  },
+  {
+    label: "说人话讲重点",
+    text: "说人话，直接讲核心结论和要怎么改，别堆术语。",
+  },
+  {
+    label: "只改这处别加戏",
+    text: "只改这一处，别动无关文件，也别加没要求的配置和抽象。",
+  },
+  {
+    label: "核对并 commit",
+    text: "按规矩核对一遍变更清单和测试结果，没问题就 commit 掉。",
+  },
 ];
 
 function isUntouchedLegacyV03QuickPhrases(list) {
-  if (!Array.isArray(list) || list.length !== LEGACY_V03_LABELS.length) {
+  if (!Array.isArray(list) || list.length !== LEGACY_V03_QUICK_PHRASES.length) {
     return false;
   }
-  return LEGACY_V03_LABELS.every(
-    (label, idx) => String(list[idx]?.label || "").trim() === label
+  return LEGACY_V03_QUICK_PHRASES.every(
+    (expected, idx) =>
+      String(list[idx]?.label || "").trim() === expected.label &&
+      String(list[idx]?.text || "").trim() === expected.text
   );
 }
 

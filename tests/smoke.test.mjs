@@ -325,18 +325,34 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
     assert.equal(defPrefs.thinkingLevel, "medium");
 
     const legacyPrefsPath = path.join(dataDir, "legacy_prefs.json");
+    const exactLegacyQuickPhrases = [
+      { label: "继续", text: "继续" },
+      {
+        label: "Review 改动",
+        text: "把刚才的改动自己 review 一遍，看看有没有边界问题或漏掉的地方。",
+      },
+      {
+        label: "跑测试贴结果",
+        text: "本机实测跑一遍测试，把真实输出贴出来看一下。",
+      },
+      {
+        label: "说人话讲重点",
+        text: "说人话，直接讲核心结论和要怎么改，别堆术语。",
+      },
+      {
+        label: "只改这处别加戏",
+        text: "只改这一处，别动无关文件，也别加没要求的配置和抽象。",
+      },
+      {
+        label: "核对并 commit",
+        text: "按规矩核对一遍变更清单和测试结果，没问题就 commit 掉。",
+      },
+    ];
     fs.writeFileSync(
       legacyPrefsPath,
       JSON.stringify({
         model: "gemini-3.1-flash-lite-preview",
-        quickPhrases: [
-          { label: "继续", text: "继续" },
-          { label: "Review 改动", text: "old" },
-          { label: "跑测试贴结果", text: "old" },
-          { label: "说人话讲重点", text: "old" },
-          { label: "只改这处别加戏", text: "old" },
-          { label: "核对并 commit", text: "old" },
-        ],
+        quickPhrases: exactLegacyQuickPhrases,
       }),
       "utf8"
     );
@@ -352,6 +368,29 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
       "未改动的旧版 v0.3.x 六键常用语应平滑升级为新版 6 键"
     );
     assert.equal(migratedPrefs.quickPhrases[5].label, "先拷问方案");
+
+    // 负向用例：保留全部 6 个旧 label 但修改了任意一条 text 时，绝不能被自动覆盖
+    const legacyCustomTextPath = path.join(dataDir, "legacy_custom_text_prefs.json");
+    const customReviewText = "我自定义的 review 指令，重点查 SQL 注入。";
+    const customizedLegacyPhrases = exactLegacyQuickPhrases.map((item, idx) =>
+      idx === 1 ? { ...item, text: customReviewText } : { ...item }
+    );
+    fs.writeFileSync(
+      legacyCustomTextPath,
+      JSON.stringify({
+        model: "gemini-4-hydrogen",
+        thinkingLevel: "medium",
+        quickPhrases: customizedLegacyPhrases,
+      }),
+      "utf8"
+    );
+    const keptCustomPrefs = loadUiPrefs(legacyCustomTextPath);
+    assert.equal(
+      keptCustomPrefs.quickPhrases[0].label,
+      "继续",
+      "保留旧 label 但修改过 text 的常用语不得触发迁移覆盖"
+    );
+    assert.equal(keptCustomPrefs.quickPhrases[1].text, customReviewText);
 
     const savedPrefs = saveUiPrefs(prefsPath, {
       model: "gemini-4-neon",

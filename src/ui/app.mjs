@@ -794,6 +794,8 @@ function fillQuickPhraseToInput(phrase) {
   const label = String(phrase?.label || text).trim();
   if (!text) return;
   elInput.value = text;
+  state.activeCandidateIndex = -1;
+  renderCandidates();
   saveCurrentSessionCache();
   updateComposerControls();
   elInput.focus();
@@ -803,7 +805,7 @@ function fillQuickPhraseToInput(phrase) {
 }
 
 const app = new App(
-  { name: "NextPromptPredictor", version: "0.4.2" },
+  { name: "NextPromptPredictor", version: "0.4.3" },
   {},
   { autoResize: false }
 );
@@ -1106,6 +1108,8 @@ async function sendQuickPhrase(phrase) {
   if (!guard.canDirectSend) {
     // 防串台安全回退：绝不误发到另一对话，而是填入输入框并复制
     elInput.value = text;
+    state.activeCandidateIndex = -1;
+    renderCandidates();
     saveCurrentSessionCache();
     updateComposerControls();
     await copyText(text, "当前防误发保护中，已填入并复制");

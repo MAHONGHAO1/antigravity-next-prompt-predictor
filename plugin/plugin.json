@@ -1,7 +1,7 @@
 {
   "name": "next-prompt-predictor",
   "displayName": "下一句预测侧边栏",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Antigravity 右侧边栏下一句预测面板（MCP App）：打开即绑定当前顶层主对话，按概率输出 3~4 条场景自适应候选下一句（支持草稿关键词扩写与模型切换），底部带 6 键单击即发常用语键盘。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

@@ -598,12 +598,11 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
       "先拷问方案",
     ]);
 
-    // 右键第 6 键「先拷问方案」-> 只填入输入框，绝不发送
-    await evalIframe(`(() => {
-      document.querySelectorAll("#keypad-grid .key-btn")[5].dispatchEvent(
-        new MouseEvent("contextmenu", { bubbles: true, cancelable: true })
-      );
-    })()`);
+    // 右键第 6 键「先拷问方案」-> 只填入输入框，绝不发送，并清除候选卡片高亮
+    const ctxMenuNotCanceled = await evalIframe(`document.querySelectorAll("#keypad-grid .key-btn")[5].dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true })
+    )`);
+    assert.equal(ctxMenuNotCanceled, false, "contextmenu 事件应被 preventDefault 拦截");
     await wait(80);
     assert.equal(await evalHost("window.__e2e.sentMessages.length"), 0, "右键不得直发");
     assert.equal(
@@ -611,8 +610,20 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
       "先别动手，逐个追问我把未定决策和风险拍板清楚再改。",
       "右键应填入完整内容到输入框"
     );
+    assert.equal(
+      await evalIframe(`document.querySelectorAll(".card.active").length`),
+      0,
+      "右键填入常用语后应清除候选卡片高亮"
+    );
 
-    // Shift+单击第 1 键「确认开工」-> 只填入输入框，绝不发送
+    // 清除高亮后再按 Tab，应能重新选中第 1 张卡片
+    const tabRestoredIdx = await evalIframe(`(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+      return [...document.querySelectorAll(".card")].findIndex((c) => c.classList.contains("active"));
+    })()`);
+    assert.equal(tabRestoredIdx, 0, "高亮清零后再按 Tab 应重新选中第 1 张卡片");
+
+    // Shift+单击第 1 键「确认开工」-> 只填入输入框，绝不发送，并清除候选卡片高亮
     await evalIframe(`(() => {
       document.querySelectorAll("#keypad-grid .key-btn")[0].dispatchEvent(
         new MouseEvent("click", { bubbles: true, cancelable: true, shiftKey: true })
@@ -623,6 +634,11 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
     assert.equal(
       await evalIframe(`document.getElementById("composer-input").value`),
       "确认，就按推荐方案直接开工。"
+    );
+    assert.equal(
+      await evalIframe(`document.querySelectorAll(".card.active").length`),
+      0,
+      "Shift+单击填入常用语后应清除候选卡片高亮"
     );
 
     // 左键单击第 2 键「继续」-> 立即直发且不清空草稿
@@ -762,6 +778,11 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
     assert.equal(sentMsgs.length, 2, "防串台保护下点击常用语绝不得误发到其他对话");
     const fallbackInput = await evalIframe(`document.getElementById("composer-input").value`);
     assert.equal(fallbackInput, "跑一下单测贴输出。", "防串台下点击常用语应退化为填入输入框");
+    assert.equal(
+      await evalIframe(`document.querySelectorAll(".card.active").length`),
+      0,
+      "防串台退化填入常用语后应清除候选卡片高亮"
+    );
 
     const afterRebind = await evalIframe(`(() => {
       document.getElementById("btn-rebind-window").click();
@@ -778,7 +799,7 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
 
     assert.equal(exceptions.length, 0, exceptions.join("\n"));
     console.log(
-      `[browser-e2e] 通过（v0.3.0 离线夹具）: ${path.basename(browserPath)} | 0 异常 | 4卡自适应+零重建 | 6键单击直发+自定义 | 草稿扩写+模型切换 | 防串台安全回退正常`
+      `[browser-e2e] 通过（v0.4.3 离线夹具）: ${path.basename(browserPath)} | 0 异常 | 4卡自适应+零重建 | 6键单击直发+右键/Shift填入清高亮 | 草稿扩写+模型切换 | 防串台安全回退正常`
     );
   } finally {
     iframeCdp?.close();
