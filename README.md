@@ -34,12 +34,18 @@
 
 ---
 
-## Requirements / 环境要求
+## Requirements & Env / 环境与变量配置
 
-- Node.js `>= 20` (tested on Node `22.x`)
-- Google Antigravity desktop app (with MCP Apps `aux_pane` support)
-- Environment variable `GEMINI_API_KEY` (read at runtime from process env; on Windows falls back to read-only `HKCU\Environment` if the host process snapshot missed it)
-- Optional proxy variables: `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` (2 s fast-fail on local proxy `CONNECT` handshake with automatic direct fallback; supports authenticated proxy URLs; Windows also checks WinINET settings)
+- Node.js `>= 20`, Google Antigravity desktop app
+- **Required / 必填**：`GEMINI_API_KEY`
+  ```bash
+  # macOS / Linux
+  export GEMINI_API_KEY="your_api_key"
+
+  # Windows PowerShell
+  setx GEMINI_API_KEY "your_api_key"
+  ```
+- **Optional / 可选**：`HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`（网络代理），`PREDICTOR_PERSONA_PATH`（自定义画像文件路径）
 
 ---
 
@@ -71,7 +77,7 @@ node scripts/install-plugin.mjs --uninstall --purge-data
 - Strict engineering review profile (ZH): `examples/persona_zh_strict.md`
 - Pragmatic engineer profile (EN): `examples/persona_en_pragmatic.md`
 
-On first run, the server copies the default template to `${PLUGIN_DATA}/persona_prompt.md` (typically `~/.gemini/antigravity/plugin_data/next-prompt-predictor/persona_prompt.md`). Set `PREDICTOR_PERSONA_PATH` if you prefer storing your persona file elsewhere.
+On first run, the default template is copied to `${PLUGIN_DATA}/persona_prompt.md` so your edits survive plugin upgrades.
 
 ---
 
