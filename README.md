@@ -1,5 +1,6 @@
 # Antigravity Next Prompt Predictor (`next-prompt-predictor`)
 
+[![Tests](https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/actions/workflows/tests.yml/badge.svg)](https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
 > An `aux_pane` **MCP App** plugin for Google Antigravity that predicts **3 persona-guided next user prompts** (`confirm_advance`, `challenge_evidence`, `correct_scope`), with `Tab` cycling, editable input, anti-cross-talk direct send (`app.sendMessage()`), and zero background polling.
