@@ -3,16 +3,16 @@
 [![Tests](https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/actions/workflows/tests.yml/badge.svg)](https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
-> An `aux_pane` **MCP App** plugin for Google Antigravity (`v0.4.0`) that predicts **3–4 ranked, scene-adaptive next user prompts** using **Gemini 4 / Interactions API** with **configurable thinking depth**, **draft keyword expansion**, and a **6-key one-click quick-phrase keypad**.
+> An `aux_pane` **MCP App** plugin for Google Antigravity (`v0.4.1`) that predicts **3–4 ranked, prompt-engineering-expert next instructions** (`≤60` ZH chars / `≤35` EN words) using **Gemini 4 / Interactions API** with **configurable thinking depth**, **draft keyword expansion**, and a **6-key one-click quick-phrase keypad**.
 >
-> 为 Google Antigravity 打造的右侧边栏 **MCP App** 下一句预测插件（`v0.4.0`）：默认接入 **Gemini 4 Hydrogen** 与 **Interactions API**（支持 **极简 / 低 / 中 / 高** 四档思考深度与 7 个模型切换、强模型优先自动降级），配合首轮目标与真实短句风格按概率输出 **3–4 条场景自适应短句**、草稿关键词扩写与底部 **6 键单击即发常用语键盘**。
+> 为 Google Antigravity 打造的右侧边栏 **MCP App** 下一句预测插件（`v0.4.1`）：默认接入 **Gemini 4 Hydrogen** 与 **Interactions API**（支持 **极简 / 低 / 中 / 高** 四档思考深度与 7 个模型切换、强模型优先自动降级），按**提示词工程专家**风格输出 **3–4 条高杠杆指令**（中文 `18–55` 字、硬上限 `60` 字；英文 `10–32` 词、硬上限 `35` 词）、草稿关键词扩写与底部 **6 键单击即发常用语键盘**。
 
 ---
 
 ## Features / 核心特性
 
-- **Scene-adaptive ranked predictions / 场景自适应概率排序**
-  - Drops rigid category slots in favor of **3–4 concise prompts** (`4–26` Chinese chars / `2–14` English words) ranked by likelihood (`#1` marked `★`).
+- **Prompt-engineering-expert ranked predictions / 提示词专家级概率排序**
+  - Drops rigid category slots in favor of **3–4 high-leverage instructions** (`18–55` Chinese chars, hard cap `60`; `10–32` English words, hard cap `35`; `#1` marked `★`) weaving together concrete target, negative guardrail, verification/output contract, and pacing checkpoints.
   - Automatically classifies the turn (`answer_choice`, `next_unfinished_step`, `verify_or_probe`, `trim_or_redirect`, `wrap_up`), references concrete files/options from the latest turn, and avoids repeating your quick-keypad phrases.
   - Extracts `initialUserGoal` and up to 6 `userStyleSamples` from your recent plain-text turns so predictions match how you actually talk.
 - **Draft keyword expansion / 草稿关键词扩写**

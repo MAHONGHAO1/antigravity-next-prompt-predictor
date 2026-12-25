@@ -1,6 +1,6 @@
 # 下一句预测侧边栏 (`next-prompt-predictor`)
 
-Antigravity 本地右侧边栏 MCP App 插件（v0.4.0）：默认接入 **Gemini 4 Hydrogen**（`Interactions API` 优先，遇繁忙/配额自动逐级降级至 `generateContent` → `3 Flash` → `Flash-Lite`），支持 **极简 / 低 / 中 / 高** 四档思考深度与 7 个模型切换、按概率输出 **3~4 条场景自适应短句**、草稿关键词扩写与底部 **6 键单击即发常用语键盘**。
+Antigravity 本地右侧边栏 MCP App 插件（v0.4.1）：默认接入 **Gemini 4 Hydrogen**（`Interactions API` 优先，遇繁忙/配额自动逐级降级至 `generateContent` → `3 Flash` → `Flash-Lite`），支持 **极简 / 低 / 中 / 高** 四档思考深度与 7 个模型切换，按**提示词工程专家**风格输出 **3~4 条高杠杆指令**（中文 ≤60 字 / 英文 ≤35 词，含对象+边界+验收标准），支持草稿扩写与底部 **6 键单击即发常用语键盘**。
 
 ## 使用方法
 

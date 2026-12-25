@@ -785,7 +785,7 @@ async function copyText(text, okMsg = "已复制到剪贴板") {
 }
 
 const app = new App(
-  { name: "NextPromptPredictor", version: "0.4.0" },
+  { name: "NextPromptPredictor", version: "0.4.1" },
   {},
   { autoResize: false }
 );

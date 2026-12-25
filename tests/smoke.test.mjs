@@ -281,7 +281,7 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
     ensurePersonaFile(userPersonaPath, templatePath);
     assert.ok(fs.readFileSync(userPersonaPath, "utf8").includes("MY CUSTOM PERSONA"));
 
-    // 未改动的 v0.2.0 旧默认模板自动升级到 v0.3.0
+    // 未改动的 v0.2.0 与 v0.3.0 旧默认模板均自动升级到 v0.4.1
     const pad = "测".repeat(1200);
     fs.writeFileSync(
       legacyPersonaPath,
@@ -296,8 +296,24 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
     );
     ensurePersonaFile(legacyPersonaPath, templatePath);
     assert.ok(
-      fs.readFileSync(legacyPersonaPath, "utf8").includes("v0.3.0"),
-      "未改动的旧版默认模板应自动升级到 v0.3.0"
+      fs.readFileSync(legacyPersonaPath, "utf8").includes("v0.4.1"),
+      "未改动的 v0.2.0 默认模板应自动升级到 v0.4.1"
+    );
+
+    const legacyV030Path = path.join(dataDir, "legacy_v030_persona.md");
+    fs.writeFileSync(
+      legacyV030Path,
+      [
+        "# 个人沟通画像（Antigravity 下一句预测 · v0.3.0）",
+        "测".repeat(650),
+        "中文通常 **4～26 个字**（英文 2～14 词），能 6 个字说完，绝不凑成 30 个字。",
+      ].join("\n"),
+      "utf8"
+    );
+    ensurePersonaFile(legacyV030Path, templatePath);
+    assert.ok(
+      fs.readFileSync(legacyV030Path, "utf8").includes("v0.4.1"),
+      "未改动的 v0.3.0 默认模板应自动升级到 v0.4.1"
     );
 
     // prefs 持久化读写（含 thinkingLevel 与旧版 v0.3.x 平滑升级）
@@ -498,6 +514,42 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
     assert.ok(seenPrompts[2].includes("<draft_hint>\n断网兜底\n</draft_hint>"));
     assert.equal(seenMeta[2].maxTokens, 4096);
     assert.equal(callCount, 3);
+
+    // 验证 28 词（~175 字符）英文专家级指令不会被旧 120 字符阈值截断
+    const longEnPrompt =
+      "Fix only the proxy timeout listener in src/gemini.mjs without changing external exports or adding dependencies; run the offline unit tests and paste the exact pass log before committing.";
+    const enRes = await predictNextSentences({
+      conversationId: FIXTURE_IDS.mainReady,
+      brainDir,
+      personaPath: userPersonaPath,
+      defaultPersonaPath: templatePath,
+      model: GEMINI_MODEL,
+      forceRefresh: true,
+      customTransport: async () => ({
+        statusCode: 200,
+        body: JSON.stringify({
+          steps: [
+            {
+              type: "model_output",
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    scene: "verify_or_probe",
+                    candidates: [
+                      { tag: "Exact fix", text: longEnPrompt },
+                      { tag: "Read-only", text: "Inspect the live 503 logs read-only first and report the root cause in 3 lines." },
+                      { tag: "Edge tests", text: "Add offline tests for timeout and invalid API key without touching unrelated modules." },
+                    ],
+                  }),
+                },
+              ],
+            },
+          ],
+        }),
+      }),
+    });
+    assert.equal(enRes.candidates[0].text, longEnPrompt, "长英文专家指令不得在 120 字符处被腰斩");
   } finally {
     fs.rmSync(brainDir, { recursive: true, force: true });
     fs.rmSync(dataDir, { recursive: true, force: true });

@@ -60,7 +60,7 @@ export function resolvePersonaPaths({
 
 function isUntouchedLegacyV020Persona(text) {
   if (typeof text !== "string") return false;
-  if (text.includes("v0.3")) return false;
+  if (text.includes("v0.3") || text.includes("v0.4")) return false;
   const len = text.trim().length;
   if (len < 1100 || len > 1600) return false;
   return (
@@ -71,8 +71,20 @@ function isUntouchedLegacyV020Persona(text) {
   );
 }
 
+function isUntouchedLegacyV030Persona(text) {
+  if (typeof text !== "string") return false;
+  if (text.includes("v0.4")) return false;
+  const len = text.trim().length;
+  if (len < 550 || len > 1300) return false;
+  return (
+    text.includes("# 个人沟通画像（Antigravity 下一句预测 · v0.3.0）") &&
+    text.includes("中文通常 **4～26 个字**") &&
+    text.includes("能 6 个字说完，绝不凑成 30 个字。")
+  );
+}
+
 /**
- * 首次运行时将默认模板复制至用户持久化路径（用户已自定义则绝不覆盖；仅对未改动的 v0.2.0 旧默认模板自动升级至 v0.3.0）
+ * 首次运行时将默认模板复制至用户持久化路径（用户已自定义则绝不覆盖；仅对未改动的旧版默认模板自动升级至 v0.4.1）
  */
 export function ensurePersonaFile(
   targetPath,
@@ -93,7 +105,10 @@ export function ensurePersonaFile(
     ) {
       try {
         const existing = fs.readFileSync(targetPath, "utf8");
-        if (isUntouchedLegacyV020Persona(existing)) {
+        if (
+          isUntouchedLegacyV020Persona(existing) ||
+          isUntouchedLegacyV030Persona(existing)
+        ) {
           fs.copyFileSync(fallback, targetPath);
         }
       } catch {
