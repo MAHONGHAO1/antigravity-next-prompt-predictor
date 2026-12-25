@@ -83,6 +83,7 @@ const state = {
   activeCandidateIndex: -1,
   basedOnStepIndex: null,
   isDraftExpand: false,
+  fallbackNotice: "",
   lastPredictedReadyKey: "",
   pollInFlight: false,
   predictInFlight: false,
@@ -407,7 +408,8 @@ function renderStatus() {
     } else if (owningId && state.activeConversationId !== owningId) {
       modeTag = "预览其他对话";
     }
-    nextText = `${baseTag} · ${modeTag}`;
+    const fallbackTag = state.fallbackNotice ? ` · ${state.fallbackNotice}` : "";
+    nextText = `${baseTag} · ${modeTag}${fallbackTag}`;
   }
 
   if (elStatusDot.className !== nextDotClass) {
@@ -736,7 +738,7 @@ async function copyText(text, okMsg = "已复制到剪贴板") {
 }
 
 const app = new App(
-  { name: "NextPromptPredictor", version: "0.3.0" },
+  { name: "NextPromptPredictor", version: "0.3.1" },
   {},
   { autoResize: false }
 );
@@ -790,6 +792,7 @@ async function triggerPrediction({
         state.candidates = sc.candidates;
         state.basedOnStepIndex = sc.basedOnStepIndex;
         state.isDraftExpand = Boolean(sc.isDraftExpand);
+        state.fallbackNotice = sc.fallbackUsed ? "已自动回退 Flash-Lite" : "";
         state.errorText = "";
 
         if (hadEmptyInput || wasMatchingOldCandidate || (forceRefresh && !draftHint)) {
@@ -799,7 +802,9 @@ async function triggerPrediction({
           saveCurrentSessionCache();
           renderCandidates();
         }
-        if (draftHint) {
+        if (sc.fallbackUsed) {
+          showToast("所选模型繁忙，本次已自动回退至备用模型", 3200);
+        } else if (draftHint) {
           showToast("已按草稿扩写 4 条");
         } else if (forceRefresh) {
           showToast("已换一批候选句");

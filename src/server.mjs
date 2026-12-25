@@ -209,7 +209,7 @@ export function createPredictorServer(customOpts = {}) {
   const server = new Server(
     {
       name: "next-prompt-predictor",
-      version: "0.3.0",
+      version: "0.3.1",
     },
     {
       capabilities: {

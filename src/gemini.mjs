@@ -36,7 +36,9 @@ export const MODEL_OPTIONS = [
 ];
 
 const PROXY_CONNECT_TIMEOUT_MS = 2000;
-const UPSTREAM_REQUEST_TIMEOUT_MS = 16_000;
+const PRIMARY_WITH_FALLBACK_TIMEOUT_MS = 7500;
+const UPSTREAM_REQUEST_TIMEOUT_MS = 14_000;
+const RETRYABLE_STATUS_CODES = new Set([404, 408, 429, 500, 502, 503, 504]);
 
 const DEFAULT_RANK_LABELS = ["首推下一步", "备选追问", "备选动作", "备选收束"];
 
@@ -373,7 +375,12 @@ function sendHttpsDirect(
   });
 }
 
-async function postGeminiJson(endpoint, apiKey, payloadObj) {
+async function postGeminiJson(
+  endpoint,
+  apiKey,
+  payloadObj,
+  { upstreamTimeoutMs = UPSTREAM_REQUEST_TIMEOUT_MS } = {}
+) {
   const targetUrl = new URL(endpoint);
   const bodyStr = JSON.stringify(payloadObj);
   const headers = {
@@ -384,7 +391,10 @@ async function postGeminiJson(endpoint, apiKey, payloadObj) {
   const proxyUrl = resolveOutboundProxyUrl(targetUrl.hostname);
   if (proxyUrl) {
     try {
-      return await sendHttpsViaConnectProxy(targetUrl, proxyUrl, headers, bodyStr);
+      return await sendHttpsViaConnectProxy(targetUrl, proxyUrl, headers, bodyStr, {
+        connectTimeoutMs: PROXY_CONNECT_TIMEOUT_MS,
+        upstreamTimeoutMs,
+      });
     } catch (err) {
       // 仅在代理连接/CONNECT 握手阶段失败时回退直连；上游请求超时直接抛出避免双倍干等
       if (err?.stage !== "proxy_connect") {
@@ -392,7 +402,7 @@ async function postGeminiJson(endpoint, apiKey, payloadObj) {
       }
     }
   }
-  return await sendHttpsDirect(targetUrl, headers, bodyStr);
+  return await sendHttpsDirect(targetUrl, headers, bodyStr, upstreamTimeoutMs);
 }
 
 function sanitizeCandidateLine(raw) {
@@ -482,12 +492,53 @@ function stripLegacyFixedSlots(personaPrompt) {
     .trim();
 }
 
-function resolveFallbackModel(selectedModel) {
-  const entry = MODEL_OPTIONS.find((m) => m.id === selectedModel);
-  if (entry?.fallbackId && entry.fallbackId !== selectedModel) {
-    return entry.fallbackId;
+function buildModelCascade(requestedModel) {
+  const model = String(requestedModel || "").trim() || GEMINI_MODEL;
+  let list;
+  if (model === "gemini-helium") {
+    list = ["gemini-helium", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite-preview"];
+  } else if (model === "gemini-3.5-flash-lite") {
+    list = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite-preview"];
+  } else if (
+    model === "gemini-3.1-flash-lite-preview" ||
+    model === "gemini-3.1-flash-lite"
+  ) {
+    list = [model, "gemini-3.5-flash-lite"];
+  } else {
+    list = [model, "gemini-3.1-flash-lite-preview"];
   }
-  return "";
+  return [...new Set(list.filter(Boolean))];
+}
+
+function formatFriendlyGeminiError(statusCode, rawBody, apiKey) {
+  if (statusCode === 503) {
+    return "Gemini 当前模型高峰繁忙 (503)，已重试备用模型仍繁忙，请稍后点「换一批」再试。";
+  }
+  if (statusCode === 429) {
+    return "Gemini 请求过于频繁或配额达上限 (429)，请稍等片刻再点「换一批」。";
+  }
+  if (statusCode === 401 || statusCode === 403) {
+    return `GEMINI_API_KEY 无效或无访问权限 (${statusCode})，请检查环境变量配置。`;
+  }
+  if (statusCode === 404) {
+    return "所选模型当前不可用 (404)，请在顶栏切换至 Flash-Lite 重试。";
+  }
+
+  let cleanMsg = "";
+  try {
+    const parsed = JSON.parse(rawBody);
+    cleanMsg = String(parsed?.error?.message || "")
+      .replace(/\s+/g, " ")
+      .trim();
+  } catch {
+    cleanMsg = String(rawBody || "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  cleanMsg = redactSecrets(cleanMsg, [apiKey]).slice(0, 120);
+  return cleanMsg
+    ? `Gemini 接口异常 (HTTP ${statusCode})：${cleanMsg}`
+    : `Gemini 接口异常 (HTTP ${statusCode})，请稍后点「换一批」重试。`;
 }
 
 /**
@@ -660,35 +711,75 @@ export async function predictNextSentences({
     },
   };
 
-  let usedModel = requestedModel;
-  let endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${usedModel}:generateContent`;
+  const cascade = buildModelCascade(requestedModel);
+  let usedModel = cascade[0];
+  let firstFailReason = "";
+  let httpRes = null;
+  let lastError = null;
 
-  let httpRes;
-  try {
-    httpRes = customTransport
-      ? await customTransport(endpoint, requestBody, usedModel)
-      : await postGeminiJson(endpoint, apiKey, requestBody);
+  for (let i = 0; i < cascade.length; i++) {
+    const candidateModel = cascade[i];
+    const hasMore = i < cascade.length - 1;
+    const attemptTimeoutMs = hasMore
+      ? PRIMARY_WITH_FALLBACK_TIMEOUT_MS
+      : UPSTREAM_REQUEST_TIMEOUT_MS;
 
-    if (httpRes.statusCode === 404) {
-      const fallbackModel = resolveFallbackModel(usedModel);
-      if (fallbackModel) {
-        usedModel = fallbackModel;
-        endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${usedModel}:generateContent`;
-        httpRes = customTransport
-          ? await customTransport(endpoint, requestBody, usedModel)
-          : await postGeminiJson(endpoint, apiKey, requestBody);
+    const attemptBody =
+      candidateModel === "gemini-helium"
+        ? {
+            ...requestBody,
+            generationConfig: {
+              ...requestBody.generationConfig,
+              thinkingConfig: { thinkingLevel: "MINIMAL" },
+            },
+          }
+        : requestBody;
+
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${candidateModel}:generateContent`;
+    usedModel = candidateModel;
+
+    try {
+      const res = customTransport
+        ? await customTransport(endpoint, attemptBody, candidateModel)
+        : await postGeminiJson(endpoint, apiKey, attemptBody, {
+            upstreamTimeoutMs: attemptTimeoutMs,
+          });
+      httpRes = res;
+      lastError = null;
+
+      if (res.statusCode === 200) {
+        break;
       }
+
+      if (hasMore && RETRYABLE_STATUS_CODES.has(res.statusCode)) {
+        if (!firstFailReason) firstFailReason = `HTTP ${res.statusCode}`;
+        continue;
+      }
+      break;
+    } catch (err) {
+      lastError = err;
+      httpRes = null;
+      if (hasMore && err?.stage === "upstream_request") {
+        if (!firstFailReason) firstFailReason = "响应超时";
+        continue;
+      }
+      break;
     }
-  } catch (err) {
+  }
+
+  if (lastError) {
     throw new Error(
-      `调用 Gemini 接口网络异常：${redactSecrets(err?.message || err, [apiKey])}`
+      `调用 Gemini 接口网络异常：${redactSecrets(lastError?.message || lastError, [apiKey])}`
     );
   }
 
-  if (httpRes.statusCode !== 200) {
-    const safeBody = redactSecrets(httpRes.body.slice(0, 360), [apiKey]);
+  if (!httpRes || httpRes.statusCode !== 200) {
     throw new Error(
-      `Gemini 接口返回 HTTP ${httpRes.statusCode}：${safeBody}`
+      formatFriendlyGeminiError(
+        httpRes?.statusCode || 0,
+        httpRes?.body || "",
+        apiKey
+      )
     );
   }
 
@@ -723,9 +814,13 @@ export async function predictNextSentences({
         ? "draft_expand"
         : "next_unfinished_step";
 
+  const fallbackUsed = usedModel !== requestedModel;
   const result = {
     conversationId,
+    requestedModel,
     model: usedModel,
+    fallbackUsed,
+    fallbackReason: fallbackUsed ? firstFailReason : "",
     scene,
     isDraftExpand: Boolean(trimmedDraft),
     basedOnStepIndex: anchorStep,

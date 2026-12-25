@@ -311,16 +311,21 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
     assert.equal(savedPrefs.quickPhrases[0].label, "跑单测");
     assert.equal(loadUiPrefs(prefsPath).model, "gemini-helium");
 
-    // 场景自适应 4 条 + HTTP 404 回退 + quick_keypad_phrases / initial_goal 注入校验
+    // 场景自适应 4 条 + HTTP 503 自动降级回退 + Helium MINIMAL 思考 + quick_keypad_phrases / initial_goal 注入校验
     let callCount = 0;
     const seenEndpoints = [];
     const seenPrompts = [];
+    const seenThinkingLevels = [];
     const mockTransport = async (endpoint, body, usedModel) => {
       callCount += 1;
       seenEndpoints.push(endpoint);
       seenPrompts.push(body?.contents?.[0]?.parts?.[0]?.text || "");
+      seenThinkingLevels.push(body?.generationConfig?.thinkingConfig?.thinkingLevel || "");
       if (usedModel === "gemini-helium") {
-        return { statusCode: 404, body: '{"error":"model not found"}' };
+        return {
+          statusCode: 503,
+          body: '{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}',
+        };
       }
       return {
         statusCode: 200,
@@ -359,7 +364,10 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
       quickPhrases: DEFAULT_QUICK_PHRASES,
       customTransport: mockTransport,
     });
-    assert.equal(first.model, "gemini-3-flash-preview", "404 应自动回退至 fallbackId");
+    assert.equal(seenThinkingLevels[0], "MINIMAL", "gemini-helium 应启用 MINIMAL thinking 降低延迟");
+    assert.equal(first.model, "gemini-3.5-flash-lite", "503 应自动回退至 gemini-3.5-flash-lite");
+    assert.equal(first.fallbackUsed, true);
+    assert.equal(first.fallbackReason, "HTTP 503");
     assert.equal(first.candidates.length, 4);
     assert.equal(first.candidates[0].label, "★ 直接拍板");
     assert.equal(first.candidates[0].text, "按这个最小方案改，跑完贴输出。");
@@ -367,6 +375,25 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
     assert.ok(seenPrompts[1].includes("<initial_goal>"));
     assert.ok(seenPrompts[1].includes("<quick_keypad_phrases>"));
     assert.equal(callCount, 2);
+
+    // 全部备用模型都返回 503 时，应返回友好中文提示而非原始 JSON
+    await assert.rejects(
+      () =>
+        predictNextSentences({
+          conversationId: FIXTURE_IDS.mainReady,
+          brainDir,
+          personaPath: userPersonaPath,
+          defaultPersonaPath: templatePath,
+          model: "gemini-helium",
+          forceRefresh: true,
+          customTransport: async () => ({
+            statusCode: 503,
+            body: '{"error":{"code":503,"message":"high demand","status":"UNAVAILABLE"}}',
+          }),
+        }),
+      (err) =>
+        err.message.includes("高峰繁忙 (503)") && !err.message.includes('"error"')
+    );
 
     // 同一请求模型未强制刷新命中缓存
     const second = await predictNextSentences({

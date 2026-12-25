@@ -80,7 +80,7 @@ test("live: 已安装插件真实读取本地 brain 并调用 Gemini 3.1 Flash-L
     );
 
     const pred = predRes.structuredContent;
-    assert.equal(pred.model, GEMINI_MODEL);
+    assert.ok(typeof pred.model === "string" && pred.model.length > 0);
     assert.ok(pred.candidates.length >= 3 && pred.candidates.length <= 4);
     assert.ok(!JSON.stringify(predRes).includes(apiKey), "严禁泄漏 API Key");
 
@@ -91,7 +91,7 @@ test("live: 已安装插件真实读取本地 brain 并调用 Gemini 3.1 Flash-L
     assert.equal(cachedRes.structuredContent?.fromCache, true);
 
     console.log(
-      `[live] 实测通过: "${targetConv.title}" (step #${pred.basedOnStepIndex}, ${pred.turnCountUsed} 轮)`
+      `[live] 实测通过: "${targetConv.title}" (step #${pred.basedOnStepIndex}, ${pred.turnCountUsed} 轮, requested=${pred.requestedModel || pred.model}, used=${pred.model}, fallback=${Boolean(pred.fallbackUsed)}${pred.fallbackReason ? `:${pred.fallbackReason}` : ""})`
     );
     for (const c of pred.candidates) {
       console.log(`  - [${c.label}] ${c.text}`);
