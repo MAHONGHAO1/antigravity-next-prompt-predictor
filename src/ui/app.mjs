@@ -24,26 +24,23 @@ const FALLBACK_THINKING_OPTIONS = [
 ];
 
 const DEFAULT_QUICK_PHRASES = [
+  { label: "确认开工", text: "确认，就按推荐方案直接开工。" },
   { label: "继续", text: "继续" },
   {
-    label: "Review 改动",
-    text: "把刚才的改动自己 review 一遍，看看有没有边界问题或漏掉的地方。",
-  },
-  {
-    label: "跑测试贴结果",
-    text: "本机实测跑一遍测试，把真实输出贴出来看一下。",
-  },
-  {
-    label: "说人话讲重点",
+    label: "说人话",
     text: "说人话，直接讲核心结论和要怎么改，别堆术语。",
   },
   {
-    label: "只改这处别加戏",
-    text: "只改这一处，别动无关文件，也别加没要求的配置和抽象。",
+    label: "自查 Review",
+    text: "把刚才的改动自己 review 一遍，重点查漏测、边界问题和多余改动。",
   },
   {
-    label: "核对并 commit",
-    text: "按规矩核对一遍变更清单和测试结果，没问题就 commit 掉。",
+    label: "你实测了吗",
+    text: "你自己实测验证过了吗？把真实输出或现象贴出来，别靠猜。",
+  },
+  {
+    label: "先拷问方案",
+    text: "先别动手，逐个追问我把未定决策和风险拍板清楚再改。",
   },
 ];
 
@@ -592,10 +589,18 @@ function renderKeypad() {
     btn.className = "key-btn";
     btn.dataset.index = String(idx);
     btn.textContent = phrase.label;
-    btn.title = `${phrase.text}（单击直接发送）`;
+    btn.title = `${phrase.text}（左键直发 · 右键 / Shift+单击填入输入框）`;
     btn.disabled = state.sendInFlight || !state.connected;
-    btn.addEventListener("click", () => {
-      void sendQuickPhrase(phrase);
+    btn.addEventListener("click", (e) => {
+      if (e.shiftKey) {
+        fillQuickPhraseToInput(phrase);
+      } else {
+        void sendQuickPhrase(phrase);
+      }
+    });
+    btn.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      fillQuickPhraseToInput(phrase);
     });
     fragment.appendChild(btn);
   });
@@ -784,8 +789,21 @@ async function copyText(text, okMsg = "已复制到剪贴板") {
   return copied;
 }
 
+function fillQuickPhraseToInput(phrase) {
+  const text = String(phrase?.text || "").trim();
+  const label = String(phrase?.label || text).trim();
+  if (!text) return;
+  elInput.value = text;
+  saveCurrentSessionCache();
+  updateComposerControls();
+  elInput.focus();
+  const end = elInput.value.length;
+  elInput.setSelectionRange(end, end);
+  showToast(`已填入输入框：「${label}」`);
+}
+
 const app = new App(
-  { name: "NextPromptPredictor", version: "0.4.1" },
+  { name: "NextPromptPredictor", version: "0.4.2" },
   {},
   { autoResize: false }
 );

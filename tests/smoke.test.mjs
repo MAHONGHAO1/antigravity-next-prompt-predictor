@@ -316,23 +316,42 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
       "未改动的 v0.3.0 默认模板应自动升级到 v0.4.1"
     );
 
-    // prefs 持久化读写（含 thinkingLevel 与旧版 v0.3.x 平滑升级）
+    // prefs 持久化读写（含 thinkingLevel、新 6 键默认与旧版 v0.3.x 平滑升级）
     const defPrefs = loadUiPrefs(prefsPath);
     assert.equal(defPrefs.quickPhrases.length, 6);
+    assert.equal(defPrefs.quickPhrases[0].label, "确认开工");
+    assert.equal(defPrefs.quickPhrases[5].label, "先拷问方案");
     assert.equal(defPrefs.model, "gemini-4-hydrogen");
     assert.equal(defPrefs.thinkingLevel, "medium");
 
     const legacyPrefsPath = path.join(dataDir, "legacy_prefs.json");
     fs.writeFileSync(
       legacyPrefsPath,
-      JSON.stringify({ model: "gemini-3.1-flash-lite-preview", quickPhrases: DEFAULT_QUICK_PHRASES }),
+      JSON.stringify({
+        model: "gemini-3.1-flash-lite-preview",
+        quickPhrases: [
+          { label: "继续", text: "继续" },
+          { label: "Review 改动", text: "old" },
+          { label: "跑测试贴结果", text: "old" },
+          { label: "说人话讲重点", text: "old" },
+          { label: "只改这处别加戏", text: "old" },
+          { label: "核对并 commit", text: "old" },
+        ],
+      }),
       "utf8"
     );
+    const migratedPrefs = loadUiPrefs(legacyPrefsPath);
     assert.equal(
-      loadUiPrefs(legacyPrefsPath).model,
+      migratedPrefs.model,
       "gemini-4-hydrogen",
       "无 thinkingLevel 字段的旧版 v0.3.x 默认模型应平滑升至 gemini-4-hydrogen"
     );
+    assert.equal(
+      migratedPrefs.quickPhrases[0].label,
+      "确认开工",
+      "未改动的旧版 v0.3.x 六键常用语应平滑升级为新版 6 键"
+    );
+    assert.equal(migratedPrefs.quickPhrases[5].label, "先拷问方案");
 
     const savedPrefs = saveUiPrefs(prefsPath, {
       model: "gemini-4-neon",

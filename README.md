@@ -3,9 +3,9 @@
 [![Tests](https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/actions/workflows/tests.yml/badge.svg)](https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
-> An `aux_pane` **MCP App** plugin for Google Antigravity (`v0.4.1`) that predicts **3–4 ranked, prompt-engineering-expert next instructions** (`≤60` ZH chars / `≤35` EN words) using **Gemini 4 / Interactions API** with **configurable thinking depth**, **draft keyword expansion**, and a **6-key one-click quick-phrase keypad**.
+> An `aux_pane` **MCP App** plugin for Google Antigravity (`v0.4.2`) that predicts **3–4 ranked, prompt-engineering-expert next instructions** (`≤60` ZH chars / `≤35` EN words) using **Gemini 4 / Interactions API** with **configurable thinking depth**, **draft keyword expansion**, and a **6-key quick-phrase keypad** (left-click to send, right-click / Shift+click to fill).
 >
-> 为 Google Antigravity 打造的右侧边栏 **MCP App** 下一句预测插件（`v0.4.1`）：默认接入 **Gemini 4 Hydrogen** 与 **Interactions API**（支持 **极简 / 低 / 中 / 高** 四档思考深度与 7 个模型切换、强模型优先自动降级），按**提示词工程专家**风格输出 **3–4 条高杠杆指令**（中文 `18–55` 字、硬上限 `60` 字；英文 `10–32` 词、硬上限 `35` 词）、草稿关键词扩写与底部 **6 键单击即发常用语键盘**。
+> 为 Google Antigravity 打造的右侧边栏 **MCP App** 下一句预测插件（`v0.4.2`）：默认接入 **Gemini 4 Hydrogen** 与 **Interactions API**（支持 **极简 / 低 / 中 / 高** 四档思考深度与 7 个模型切换、强模型优先自动降级），按**提示词工程专家**风格输出 **3–4 条高杠杆指令**（中文 `18–55` 字、硬上限 `60` 字；英文 `10–32` 词、硬上限 `35` 词）、草稿关键词扩写与底部 **6 键常用语键盘（左键直发 / 右键或 Shift+点击填入）**。
 
 ---
 
@@ -17,9 +17,9 @@
   - Extracts `initialUserGoal` and up to 6 `userStyleSamples` from your recent plain-text turns so predictions match how you actually talk.
 - **Draft keyword expansion / 草稿关键词扩写**
   - Type a rough keyword or half-sentence in the input box and click **「按草稿扩写」** to expand it into 4 ready-to-send full prompts in your voice.
-- **6-key quick-phrase keypad / 6 键单击即发常用语键盘**
-  - Bottom `3 × 2` keypad defaults to: `继续`、`Review 改动`、`跑测试贴结果`、`说人话讲重点`、`只改这处别加戏`、`核对并 commit`.
-  - **Single-click sends immediately** when safely bound to the current conversation; falls back to fill + clipboard copy when anti-cross-talk guard is active.
+- **6-key quick-phrase keypad / 6 键常用语键盘（左键直发 / 右键填入）**
+  - Bottom `3 × 2` keypad defaults to: `确认开工`、`继续`、`说人话`、`自查 Review`、`你实测了吗`、`先拷问方案`.
+  - **Left-click sends immediately** when safely bound (falls back to fill + copy when anti-cross-talk guard is active). **Right-click or `Shift+click` fills the input box** without sending so you can tweak before sending.
   - Click **「自定义」** to edit labels and phrases inline (persisted to `${PLUGIN_DATA}/ui_prefs.json`, zero `localStorage`).
 - **Gemini 4 / Interactions API & thinking depth / 强推理模型与思考深度可调**
   - Supports `/v1beta/interactions` (`store: false`, `Api-Revision: 2026-05-20`) with automatic fallback to `generateContent` and a tiered strong-model-first cascade (`4 Carbon` / `4 Neon` / `Helium` / `4 Hydrogen` → `3 Flash` → `Flash-Lite 3.5` → `Flash-Lite 3.1`) on `429`/`503`/timeout.

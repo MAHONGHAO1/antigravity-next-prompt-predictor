@@ -585,14 +585,52 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
       assert.equal(snap.stableToken, "keep_alive");
     }
 
-    // 6 键常用语键盘：单击直接发送，且不清空输入框已有草稿
-    const keyCount = await evalIframe(`document.querySelectorAll("#keypad-grid .key-btn").length`);
-    assert.equal(keyCount, 6);
+    // 6 键常用语键盘：核对新 6 键顺序、左键直发（不清空草稿）、右键 / Shift+单击填入输入框不直发
+    const keyLabels = await evalIframe(
+      `[...document.querySelectorAll("#keypad-grid .key-btn")].map(b => b.textContent)`
+    );
+    assert.deepEqual(keyLabels, [
+      "确认开工",
+      "继续",
+      "说人话",
+      "自查 Review",
+      "你实测了吗",
+      "先拷问方案",
+    ]);
+
+    // 右键第 6 键「先拷问方案」-> 只填入输入框，绝不发送
+    await evalIframe(`(() => {
+      document.querySelectorAll("#keypad-grid .key-btn")[5].dispatchEvent(
+        new MouseEvent("contextmenu", { bubbles: true, cancelable: true })
+      );
+    })()`);
+    await wait(80);
+    assert.equal(await evalHost("window.__e2e.sentMessages.length"), 0, "右键不得直发");
+    assert.equal(
+      await evalIframe(`document.getElementById("composer-input").value`),
+      "先别动手，逐个追问我把未定决策和风险拍板清楚再改。",
+      "右键应填入完整内容到输入框"
+    );
+
+    // Shift+单击第 1 键「确认开工」-> 只填入输入框，绝不发送
+    await evalIframe(`(() => {
+      document.querySelectorAll("#keypad-grid .key-btn")[0].dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true, shiftKey: true })
+      );
+    })()`);
+    await wait(80);
+    assert.equal(await evalHost("window.__e2e.sentMessages.length"), 0, "Shift+单击不得直发");
+    assert.equal(
+      await evalIframe(`document.getElementById("composer-input").value`),
+      "确认，就按推荐方案直接开工。"
+    );
+
+    // 左键单击第 2 键「继续」-> 立即直发且不清空草稿
     await evalIframe(`(() => {
       const input = document.getElementById("composer-input");
       input.value = "断网超时";
       input.dispatchEvent(new Event("input", { bubbles: true }));
-      document.querySelectorAll("#keypad-grid .key-btn")[0].click();
+      document.querySelectorAll("#keypad-grid .key-btn")[1].click();
     })()`);
     let sentMsgs = [];
     for (let i = 0; i < 30; i++) {

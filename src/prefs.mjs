@@ -12,28 +12,43 @@ import {
 } from "./gemini.mjs";
 
 export const DEFAULT_QUICK_PHRASES = [
+  { label: "确认开工", text: "确认，就按推荐方案直接开工。" },
   { label: "继续", text: "继续" },
   {
-    label: "Review 改动",
-    text: "把刚才的改动自己 review 一遍，看看有没有边界问题或漏掉的地方。",
-  },
-  {
-    label: "跑测试贴结果",
-    text: "本机实测跑一遍测试，把真实输出贴出来看一下。",
-  },
-  {
-    label: "说人话讲重点",
+    label: "说人话",
     text: "说人话，直接讲核心结论和要怎么改，别堆术语。",
   },
   {
-    label: "只改这处别加戏",
-    text: "只改这一处，别动无关文件，也别加没要求的配置和抽象。",
+    label: "自查 Review",
+    text: "把刚才的改动自己 review 一遍，重点查漏测、边界问题和多余改动。",
   },
   {
-    label: "核对并 commit",
-    text: "按规矩核对一遍变更清单和测试结果，没问题就 commit 掉。",
+    label: "你实测了吗",
+    text: "你自己实测验证过了吗？把真实输出或现象贴出来，别靠猜。",
+  },
+  {
+    label: "先拷问方案",
+    text: "先别动手，逐个追问我把未定决策和风险拍板清楚再改。",
   },
 ];
+
+const LEGACY_V03_LABELS = [
+  "继续",
+  "Review 改动",
+  "跑测试贴结果",
+  "说人话讲重点",
+  "只改这处别加戏",
+  "核对并 commit",
+];
+
+function isUntouchedLegacyV03QuickPhrases(list) {
+  if (!Array.isArray(list) || list.length !== LEGACY_V03_LABELS.length) {
+    return false;
+  }
+  return LEGACY_V03_LABELS.every(
+    (label, idx) => String(list[idx]?.label || "").trim() === label
+  );
+}
 
 export const DEFAULT_UI_PREFS_PATH = path.join(
   path.dirname(DEFAULT_PLUGIN_DATA_PERSONA_PATH),
@@ -142,10 +157,14 @@ export function loadUiPrefs(prefsPath = DEFAULT_UI_PREFS_PATH) {
       model = GEMINI_MODEL;
     }
 
+    const quickPhrases = isUntouchedLegacyV03QuickPhrases(parsed.quickPhrases)
+      ? DEFAULT_QUICK_PHRASES.map((p) => ({ ...p }))
+      : normalizeQuickPhrases(parsed.quickPhrases);
+
     return {
       model,
       thinkingLevel: normalizeThinkingLevel(parsed.thinkingLevel),
-      quickPhrases: normalizeQuickPhrases(parsed.quickPhrases),
+      quickPhrases,
     };
   } catch {
     return defaults;
