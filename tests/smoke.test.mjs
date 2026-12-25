@@ -6,6 +6,7 @@ import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
+  DEFAULT_QUICK_PHRASES,
   GEMINI_MODEL,
   PROJECT_ROOT,
   buildDialogueContextBlock,
@@ -14,13 +15,16 @@ import {
   getTranscriptPath,
   inspectTranscriptSummary,
   listTopLevelConversations,
+  loadUiPrefs,
   predictNextSentences,
   redactSecrets,
   resolveOutboundProxyUrl,
+  saveUiPrefs,
+  truncateTailHeavy,
 } from "../src/core.mjs";
 import { FIXTURE_IDS, createFixtureBrainDir } from "./helpers.mjs";
 
-test("1. 隐私裁剪、大文件逆向尾读、半轮未回复提示、密钥/代理凭证脱敏与 NO_PROXY", () => {
+test("1. 隐私裁剪、中间等待废话替换、首轮目标与风格样本、尾重截断、逆向尾读与脱敏", () => {
   const brainDir = createFixtureBrainDir();
   const fixturePath = getTranscriptPath(FIXTURE_IDS.mainReady, brainDir);
 
@@ -36,6 +40,10 @@ test("1. 隐私裁剪、大文件逆向尾读、半轮未回复提示、密钥/�
       extracted.turns[4].userText.length <= 1250 &&
         extracted.turns[4].userText.includes("单条过长已截断"),
       "超长单条消息应自动截断"
+    );
+    assert.ok(
+      extracted.initialUserGoal.includes("第1轮用户提问"),
+      "应提取首轮用户总目标"
     );
 
     const block = buildDialogueContextBlock(extracted.turns);
@@ -56,6 +64,71 @@ test("1. 隐私裁剪、大文件逆向尾读、半轮未回复提示、密钥/�
         `隐私裁剪后不得包含敏感或冗余片段: ${forbidden}`
       );
     }
+
+    // 中间后台等待废话替换 + 风格样本提取
+    const chatterPath = path.join(brainDir, "chatter.jsonl");
+    const longEndMarker = "最终结论与待拍板选项_END_MARKER";
+    const longReply = `${"背景说明".repeat(320)} ${longEndMarker}`;
+    fs.writeFileSync(
+      chatterPath,
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          content: "<USER_REQUEST>\n帮我重构预测模块并跑测试\n</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          content: "正在后台运行构建任务，完成后通知你。",
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: "SYSTEM",
+          type: "SYSTEM_MESSAGE",
+          status: "DONE",
+          content: "<SYSTEM_MESSAGE>task finished</SYSTEM_MESSAGE>",
+        }),
+        JSON.stringify({
+          step_index: 3,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          content: longReply,
+        }),
+        JSON.stringify({
+          step_index: 4,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          content: "<USER_REQUEST>\n说人话\n</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 5,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          content: "改完了，只动了一个文件。",
+        }),
+      ].join("\n"),
+      "utf8"
+    );
+    const chatterExt = extractRecentDialogueTurns(chatterPath, { maxTurns: 5 });
+    assert.ok(
+      !chatterExt.turns[0].assistantText.includes("正在后台运行构建任务"),
+      "SYSTEM_MESSAGE 唤醒后的新最终回复应替换中间过渡废话"
+    );
+    assert.ok(chatterExt.turns[0].assistantText.includes(longEndMarker));
+    assert.ok(
+      chatterExt.userStyleSamples.includes("说人话"),
+      "应提取用户真实短句风格样本"
+    );
+    const tailHeavy = truncateTailHeavy(longReply, 400);
+    assert.ok(tailHeavy.includes(longEndMarker), "尾重截断必须保留末尾结论");
 
     // 构造 >360 KB 大文件，验证尾部逆向分块读取不会全量读盘
     const bigPath = path.join(brainDir, "big-transcript.jsonl");
@@ -189,10 +262,12 @@ test("2. 夹具会话枚举：100% 过滤 /btw 与子代理，且按真实人机
   }
 });
 
-test("3. 画像文件首次引导与升级防覆盖 + 确定性预测归一化与缓存验证", async () => {
+test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适应 4 条预测、草稿扩写与模型 404 回退", async () => {
   const brainDir = createFixtureBrainDir();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "npp-data-"));
   const userPersonaPath = path.join(dataDir, "persona_prompt.md");
+  const legacyPersonaPath = path.join(dataDir, "legacy_persona.md");
+  const prefsPath = path.join(dataDir, "ui_prefs.json");
   const templatePath = path.join(PROJECT_ROOT, "config", "persona_prompt.md");
 
   try {
@@ -201,14 +276,52 @@ test("3. 画像文件首次引导与升级防覆盖 + 确定性预测归一化�
     assert.equal(bootstrapped, userPersonaPath);
     assert.equal(fs.existsSync(userPersonaPath), true);
 
-    // 模拟用户自定义修改后，再次 ensurePersonaFile 不得覆盖
+    // 用户自定义修改后绝不覆盖
     fs.writeFileSync(userPersonaPath, "# MY CUSTOM PERSONA\n保持简短。", "utf8");
     ensurePersonaFile(userPersonaPath, templatePath);
     assert.ok(fs.readFileSync(userPersonaPath, "utf8").includes("MY CUSTOM PERSONA"));
 
+    // 未改动的 v0.2.0 旧默认模板自动升级到 v0.3.0
+    const pad = "测".repeat(1200);
+    fs.writeFileSync(
+      legacyPersonaPath,
+      [
+        "# 个人沟通画像（Antigravity 下一句预测）",
+        pad,
+        "## 每次必须输出的 3 条候选句结构",
+        "1. `confirm_advance`（确认 / 推进下一步）：",
+        "## 口吻参考（只学节奏与劲道，别照抄无关业务词）",
+      ].join("\n"),
+      "utf8"
+    );
+    ensurePersonaFile(legacyPersonaPath, templatePath);
+    assert.ok(
+      fs.readFileSync(legacyPersonaPath, "utf8").includes("v0.3.0"),
+      "未改动的旧版默认模板应自动升级到 v0.3.0"
+    );
+
+    // prefs 持久化读写
+    const defPrefs = loadUiPrefs(prefsPath);
+    assert.equal(defPrefs.quickPhrases.length, 6);
+    const savedPrefs = saveUiPrefs(prefsPath, {
+      model: "gemini-helium",
+      quickPhrases: [{ label: "跑单测", text: "跑一下单元测试并贴输出。" }],
+    });
+    assert.equal(savedPrefs.model, "gemini-helium");
+    assert.equal(savedPrefs.quickPhrases[0].label, "跑单测");
+    assert.equal(loadUiPrefs(prefsPath).model, "gemini-helium");
+
+    // 场景自适应 4 条 + HTTP 404 回退 + quick_keypad_phrases / initial_goal 注入校验
     let callCount = 0;
-    const mockTransport = async () => {
+    const seenEndpoints = [];
+    const seenPrompts = [];
+    const mockTransport = async (endpoint, body, usedModel) => {
       callCount += 1;
+      seenEndpoints.push(endpoint);
+      seenPrompts.push(body?.contents?.[0]?.parts?.[0]?.text || "");
+      if (usedModel === "gemini-helium") {
+        return { statusCode: 404, body: '{"error":"model not found"}' };
+      }
       return {
         statusCode: 200,
         body: JSON.stringify({
@@ -218,10 +331,14 @@ test("3. 画像文件首次引导与升级防覆盖 + 确定性预测归一化�
                 parts: [
                   {
                     text: JSON.stringify({
+                      scene: body?.contents?.[0]?.parts?.[0]?.text?.includes("<draft_hint>")
+                        ? "draft_expand"
+                        : "verify_or_probe",
                       candidates: [
-                        { kind: "confirm_advance", text: "1. **按这个最小方案直接改，跑完贴输出。**" },
-                        { kind: "challenge_evidence", text: "你刚实测了吗？把报错贴出来核一下。" },
-                        { kind: "correct_scope", text: "别动无关文件，只改这处。" },
+                        { tag: "直接拍板", text: "1. **按这个最小方案改，跑完贴输出。**" },
+                        { tag: "追问边界", text: "断网或没权限时会不会卡死？" },
+                        { tag: "收束范围", text: "只改这一处，无关文件别动。" },
+                        { tag: "核对清单", text: "顺便把修改清单贴一下。" },
                       ],
                     }),
                   },
@@ -238,29 +355,54 @@ test("3. 画像文件首次引导与升级防覆盖 + 确定性预测归一化�
       brainDir,
       personaPath: userPersonaPath,
       defaultPersonaPath: templatePath,
+      model: "gemini-helium",
+      quickPhrases: DEFAULT_QUICK_PHRASES,
       customTransport: mockTransport,
     });
-    assert.equal(first.model, GEMINI_MODEL);
+    assert.equal(first.model, "gemini-3-flash-preview", "404 应自动回退至 fallbackId");
+    assert.equal(first.candidates.length, 4);
+    assert.equal(first.candidates[0].label, "★ 直接拍板");
+    assert.equal(first.candidates[0].text, "按这个最小方案改，跑完贴输出。");
     assert.equal(first.fromCache, false);
-    assert.equal(first.candidates[0].text, "按这个最小方案直接改，跑完贴输出。");
-    assert.equal(callCount, 1);
+    assert.ok(seenPrompts[1].includes("<initial_goal>"));
+    assert.ok(seenPrompts[1].includes("<quick_keypad_phrases>"));
+    assert.equal(callCount, 2);
 
+    // 同一请求模型未强制刷新命中缓存
     const second = await predictNextSentences({
       conversationId: FIXTURE_IDS.mainReady,
       brainDir,
       personaPath: userPersonaPath,
       defaultPersonaPath: templatePath,
+      model: "gemini-helium",
+      quickPhrases: DEFAULT_QUICK_PHRASES,
       customTransport: mockTransport,
     });
     assert.equal(second.fromCache, true);
-    assert.equal(callCount, 1, "同一 anchorStep 未强制刷新应命中内存缓存");
+    assert.equal(callCount, 2);
+
+    // draftHint 草稿扩写不走缓存并注入 <draft_hint>
+    const expanded = await predictNextSentences({
+      conversationId: FIXTURE_IDS.mainReady,
+      brainDir,
+      personaPath: userPersonaPath,
+      defaultPersonaPath: templatePath,
+      model: GEMINI_MODEL,
+      draftHint: "断网兜底",
+      customTransport: mockTransport,
+    });
+    assert.equal(expanded.isDraftExpand, true);
+    assert.equal(expanded.scene, "draft_expand");
+    assert.equal(expanded.fromCache, false);
+    assert.ok(seenPrompts[2].includes("<draft_hint>\n断网兜底\n</draft_hint>"));
+    assert.equal(callCount, 3);
   } finally {
     fs.rmSync(brainDir, { recursive: true, force: true });
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
 
-test("4. 打包后 dist/server.cjs MCP stdio 握手、工具名 <=64 字符、APP_ONLY 无 resourceUri 与 CSP 自检", async () => {
+test("4. 打包后 dist/server.cjs MCP stdio 握手、工具名 <=64 字符、APP_ONLY 无 resourceUri 与 app_save_prefs", async () => {
   const brainDir = createFixtureBrainDir();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "npp-mcp-data-"));
   const distServer = path.join(PROJECT_ROOT, "dist", "server.cjs");
@@ -271,7 +413,7 @@ test("4. 打包后 dist/server.cjs MCP stdio 握手、工具名 <=64 字符、AP
   assert.ok(fs.existsSync(distHtml), "dist/app.html 应已构建");
 
   const client = new Client(
-    { name: "npp-offline-smoke", version: "0.2.0" },
+    { name: "npp-offline-smoke", version: "0.3.0" },
     { capabilities: {} }
   );
   const transport = new StdioClientTransport({
@@ -281,6 +423,7 @@ test("4. 打包后 dist/server.cjs MCP stdio 握手、工具名 <=64 字符、AP
       `--app-html=${distHtml}`,
       `--persona=${path.join(dataDir, "persona_prompt.md")}`,
       `--default-persona=${defaultPersona}`,
+      `--prefs=${path.join(dataDir, "ui_prefs.json")}`,
       `--brain-dir=${brainDir}`,
     ],
     env: {
@@ -288,6 +431,7 @@ test("4. 打包后 dist/server.cjs MCP stdio 握手、工具名 <=64 字符、AP
       ANTIGRAVITY_LS_ADDRESS: "",
       ANTIGRAVITY_CSRF_TOKEN: "",
       PREDICTOR_PERSONA_PATH: "",
+      PREDICTOR_PREFS_PATH: "",
     },
   });
 
@@ -305,12 +449,12 @@ test("4. 打包后 dist/server.cjs MCP stdio 握手、工具名 <=64 字符、AP
     const entrypoints = openTool._meta?.["com.google.antigravity/ui"]?.entrypoints || [];
     assert.equal(entrypoints[0]?.type, "aux_pane");
 
-    const pollTool = toolsRes.tools.find((t) => t.name === "app_poll_state");
-    const predictTool = toolsRes.tools.find((t) => t.name === "app_predict_next");
-    assert.deepEqual(pollTool?._meta?.ui?.visibility, ["app"]);
-    assert.deepEqual(predictTool?._meta?.ui?.visibility, ["app"]);
-    assert.equal(pollTool?._meta?.ui?.resourceUri, undefined);
-    assert.equal(predictTool?._meta?.ui?.resourceUri, undefined);
+    for (const appToolName of ["app_poll_state", "app_predict_next", "app_save_prefs"]) {
+      const t = toolsRes.tools.find((x) => x.name === appToolName);
+      assert.ok(t, `应注册工具 ${appToolName}`);
+      assert.deepEqual(t._meta?.ui?.visibility, ["app"]);
+      assert.equal(t._meta?.ui?.resourceUri, undefined);
+    }
 
     const resRead = await client.readResource({
       uri: "ui://next-prompt-predictor/app.html",
@@ -320,15 +464,34 @@ test("4. 打包后 dist/server.cjs MCP stdio 握手、工具名 <=64 字符、AP
     assert.ok(htmlContent.includes("<script>"));
     assert.ok(!/<script[^>]+src=/i.test(htmlContent));
     assert.ok(!/<link[^>]+rel=["']stylesheet["']/i.test(htmlContent));
+    assert.ok(!htmlContent.includes("localStorage"), "前端单文件严禁使用 localStorage");
 
     const openRes = await client.callTool({ name: "open_panel", arguments: {} });
     assert.equal(Boolean(openRes.isError), false);
     assert.equal(openRes.structuredContent?.activeConversationId, FIXTURE_IDS.mainReady);
+    assert.equal(openRes.structuredContent?.prefs?.quickPhrases?.length, 6);
     assert.equal(
       fs.existsSync(path.join(dataDir, "persona_prompt.md")),
       true,
       "首次调用 open_panel 后应自动引导生成持久化画像文件"
     );
+
+    const saveRes = await client.callTool({
+      name: "app_save_prefs",
+      arguments: {
+        model: "gemini-3.5-flash-lite",
+        quickPhrases: [
+          { label: "继续", text: "继续" },
+          { label: "跑全量", text: "跑一下全量测试。" },
+        ],
+      },
+    });
+    assert.equal(Boolean(saveRes.isError), false);
+    assert.equal(saveRes.structuredContent?.prefs?.model, "gemini-3.5-flash-lite");
+
+    const pollRes = await client.callTool({ name: "app_poll_state", arguments: {} });
+    assert.equal(pollRes.structuredContent?.prefs?.model, "gemini-3.5-flash-lite");
+    assert.equal(pollRes.structuredContent?.prefs?.quickPhrases?.[1]?.label, "跑全量");
   } finally {
     await client.close();
     fs.rmSync(brainDir, { recursive: true, force: true });

@@ -45,7 +45,7 @@
       color: var(--text-primary);
       font-family: var(--font-ui);
       font-size: 13px;
-      line-height: 1.45;
+      line-height: 1.4;
       -webkit-font-smoothing: antialiased;
     }
 
@@ -53,36 +53,45 @@
       display: flex;
       flex-direction: column;
       height: 100vh;
-      padding: 10px 12px 12px;
-      gap: 10px;
+      padding: 9px 11px 10px;
+      gap: 8px;
       overflow: hidden;
     }
 
     .topbar {
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 5px;
       flex-shrink: 0;
     }
 
     .select-row {
       display: flex;
-      gap: 6px;
+      gap: 5px;
       align-items: center;
     }
 
     select {
-      flex: 1;
-      min-width: 0;
-      height: 30px;
-      padding: 0 8px;
+      height: 29px;
+      padding: 0 6px;
       border-radius: 6px;
       border: 1px solid var(--border-primary);
       background: var(--bg-secondary);
       color: var(--text-primary);
       font-family: inherit;
-      font-size: 12.5px;
+      font-size: 12px;
       outline: none;
+    }
+
+    #session-select {
+      flex: 1;
+      min-width: 0;
+    }
+
+    #model-select {
+      width: 108px;
+      flex-shrink: 0;
+      font-size: 11.5px;
     }
 
     select:focus {
@@ -90,17 +99,25 @@
     }
 
     .icon-btn {
-      height: 30px;
-      padding: 0 9px;
+      height: 29px;
+      padding: 0 8px;
       border-radius: 6px;
       border: 1px solid var(--border-primary);
       background: var(--bg-secondary);
       color: var(--text-primary);
       font-family: inherit;
-      font-size: 12px;
+      font-size: 11.5px;
       cursor: pointer;
       white-space: nowrap;
+      flex-shrink: 0;
       transition: background 0.12s, border-color 0.12s;
+    }
+
+    .icon-btn.expand-mode {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
     }
 
     .icon-btn:hover:not(:disabled) {
@@ -118,7 +135,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      font-size: 11.5px;
+      font-size: 11px;
       color: var(--text-secondary);
     }
 
@@ -169,7 +186,7 @@
       padding: 0;
       color: var(--text-secondary);
       font-family: inherit;
-      font-size: 11.5px;
+      font-size: 11px;
       cursor: pointer;
       text-decoration: underline;
       text-underline-offset: 2px;
@@ -186,15 +203,15 @@
       overflow-y: auto;
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 6px;
       padding-right: 2px;
     }
 
     .card {
       display: flex;
       flex-direction: column;
-      gap: 5px;
-      padding: 9px 10px;
+      gap: 3px;
+      padding: 7px 9px;
       border-radius: 8px;
       border: 1px solid var(--border-primary);
       background: var(--bg-secondary);
@@ -218,7 +235,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 6px;
-      font-size: 11px;
+      font-size: 10.5px;
       color: var(--text-secondary);
     }
 
@@ -232,8 +249,8 @@
     }
 
     .tab-hint {
-      font-size: 10.5px;
-      padding: 1px 5px;
+      font-size: 10px;
+      padding: 0 5px;
       border-radius: 4px;
       border: 1px solid var(--border-primary);
       color: var(--text-tertiary);
@@ -245,19 +262,20 @@
     }
 
     .card-text {
-      font-size: 13px;
+      font-size: 12.5px;
       color: var(--text-primary);
       word-break: break-word;
+      line-height: 1.4;
     }
 
     .empty-box {
-      padding: 14px 12px;
+      padding: 12px 11px;
       border-radius: 8px;
       border: 1px dashed var(--border-primary);
       background: var(--bg-secondary);
       color: var(--text-secondary);
       font-size: 12px;
-      line-height: 1.55;
+      line-height: 1.5;
     }
 
     .empty-box.error {
@@ -269,8 +287,8 @@
       flex-shrink: 0;
       display: flex;
       flex-direction: column;
-      gap: 7px;
-      padding-top: 8px;
+      gap: 6px;
+      padding-top: 7px;
       border-top: 1px solid var(--border-primary);
     }
 
@@ -278,23 +296,24 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      font-size: 11px;
+      font-size: 10.5px;
       color: var(--text-secondary);
+      gap: 6px;
     }
 
     textarea {
       width: 100%;
-      min-height: 66px;
-      max-height: 130px;
+      min-height: 50px;
+      max-height: 112px;
       resize: vertical;
-      padding: 8px 9px;
+      padding: 7px 8px;
       border-radius: 7px;
       border: 1px solid var(--border-primary);
       background: var(--bg-secondary);
       color: var(--text-primary);
       font-family: inherit;
-      font-size: 13px;
-      line-height: 1.45;
+      font-size: 12.5px;
+      line-height: 1.4;
       outline: none;
     }
 
@@ -307,13 +326,13 @@
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 6px 8px;
+      padding: 5px 8px;
       border-radius: 6px;
       border: 1px solid rgba(210, 153, 34, 0.45);
       background: rgba(210, 153, 34, 0.1);
       color: var(--warning);
-      font-size: 11.5px;
-      line-height: 1.4;
+      font-size: 11px;
+      line-height: 1.35;
     }
 
     .guard-banner.visible {
@@ -323,13 +342,13 @@
     .rebind-btn {
       display: none;
       flex-shrink: 0;
-      padding: 2px 8px;
+      padding: 2px 7px;
       border-radius: 4px;
       border: 1px solid rgba(210, 153, 34, 0.65);
       background: transparent;
       color: var(--warning);
       font-family: inherit;
-      font-size: 11px;
+      font-size: 10.5px;
       cursor: pointer;
       white-space: nowrap;
     }
@@ -345,18 +364,18 @@
     .action-row {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 7px;
     }
 
     .btn-primary {
       flex: 1;
-      height: 32px;
+      height: 30px;
       border-radius: 6px;
       border: 1px solid transparent;
       background: var(--accent);
       color: #0b1220;
       font-family: inherit;
-      font-size: 12.5px;
+      font-size: 12px;
       font-weight: 600;
       cursor: pointer;
       transition: opacity 0.12s;
@@ -376,14 +395,14 @@
     }
 
     .btn-secondary {
-      height: 32px;
-      padding: 0 12px;
+      height: 30px;
+      padding: 0 11px;
       border-radius: 6px;
       border: 1px solid var(--border-primary);
       background: var(--bg-secondary);
       color: var(--text-primary);
       font-family: inherit;
-      font-size: 12.5px;
+      font-size: 12px;
       cursor: pointer;
     }
 
@@ -397,10 +416,142 @@
       cursor: not-allowed;
     }
 
-    .toast {
+    .keypad-section {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding-top: 6px;
+      border-top: 1px solid var(--border-primary);
+    }
+
+    .keypad-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 10.5px;
+      color: var(--text-secondary);
+    }
+
+    .keypad-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 6px;
+    }
+
+    .key-btn {
+      height: 31px;
+      padding: 0 6px;
+      border-radius: 7px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-secondary);
+      color: var(--text-primary);
+      font-family: inherit;
       font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      transition: background 0.1s, border-color 0.1s, transform 0.06s;
+    }
+
+    .key-btn:hover:not(:disabled) {
+      background: var(--bg-tertiary);
+      border-color: var(--accent);
       color: var(--accent);
-      min-height: 16px;
+    }
+
+    .key-btn:active:not(:disabled) {
+      transform: translateY(1px);
+    }
+
+    .key-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .keypad-editor {
+      display: none;
+      flex-direction: column;
+      gap: 5px;
+      padding: 7px;
+      border-radius: 7px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-secondary);
+      max-height: 210px;
+      overflow-y: auto;
+    }
+
+    .keypad-editor.open {
+      display: flex;
+    }
+
+    .keypad-edit-row {
+      display: grid;
+      grid-template-columns: 92px minmax(0, 1fr);
+      gap: 5px;
+    }
+
+    .keypad-edit-row input {
+      height: 26px;
+      padding: 0 6px;
+      border-radius: 5px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 11.5px;
+      outline: none;
+      min-width: 0;
+    }
+
+    .keypad-edit-row input:focus {
+      border-color: var(--accent);
+    }
+
+    .keypad-editor-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 6px;
+      padding-top: 3px;
+    }
+
+    .mini-btn {
+      height: 25px;
+      padding: 0 9px;
+      border-radius: 5px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    .mini-btn.primary {
+      background: var(--accent);
+      border-color: transparent;
+      color: #0b1220;
+      font-weight: 600;
+    }
+
+    html[data-theme="light"] .mini-btn.primary {
+      color: #ffffff;
+    }
+
+    .mini-btn.spacer {
+      margin-right: auto;
+      color: var(--text-secondary);
+    }
+
+    .toast {
+      font-size: 11px;
+      color: var(--accent);
+      min-height: 15px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
   </style>
 </head>
@@ -411,7 +562,10 @@
         <select id="session-select" aria-label="选择或绑定主对话">
           <option value="__pending__">正在绑定当前主对话…</option>
         </select>
-        <button id="btn-refresh" class="icon-btn" type="button" title="立即重新生成 3 条候选下一句">刷新 / 换一批</button>
+        <select id="model-select" aria-label="选择预测模型" title="切换预测模型（自动保存）">
+          <option value="gemini-3.1-flash-lite-preview">Flash-Lite 3.1</option>
+        </select>
+        <button id="btn-refresh" class="icon-btn" type="button" title="换一批候选下一句；在输入框先打字可按草稿扩写">换一批</button>
       </div>
       <div class="status-row">
         <div class="status-left">
@@ -428,13 +582,13 @@
 
     <div class="composer">
       <div class="composer-label-row">
-        <span>按 <code>Tab</code> 循环切换填入，可直接编辑</span>
+        <span><code>Tab</code> 循环填入 · 先写关键词可点「按草稿扩写」</span>
         <span id="toast-msg" class="toast"></span>
       </div>
       <textarea
         id="composer-input"
-        rows="3"
-        placeholder="按 Tab 填入候选下一句，或直接修改后按 Ctrl+Enter 发送…"
+        rows="2"
+        placeholder="按 Tab 填入候选句，或敲半截关键词后点右上角扩写…"
       ></textarea>
       <div id="guard-banner" class="guard-banner">
         <span id="guard-text"></span>
@@ -443,6 +597,15 @@
       <div class="action-row">
         <button id="btn-send" class="btn-primary" type="button" disabled>发送 (Ctrl+Enter)</button>
         <button id="btn-copy" class="btn-secondary" type="button" disabled>一键复制</button>
+      </div>
+
+      <div class="keypad-section">
+        <div class="keypad-header">
+          <span>常用语 · 单击即发</span>
+          <button id="btn-edit-keypad" class="link-btn" type="button">自定义</button>
+        </div>
+        <div id="keypad-grid" class="keypad-grid" role="group" aria-label="常用语快捷键"></div>
+        <div id="keypad-editor" class="keypad-editor" aria-label="编辑常用语"></div>
       </div>
     </div>
   </div>

@@ -58,24 +58,56 @@ export function resolvePersonaPaths({
   };
 }
 
+function isUntouchedLegacyV020Persona(text) {
+  if (typeof text !== "string") return false;
+  if (text.includes("v0.3")) return false;
+  const len = text.trim().length;
+  if (len < 1100 || len > 1600) return false;
+  return (
+    text.includes("# 个人沟通画像（Antigravity 下一句预测）") &&
+    text.includes("## 每次必须输出的 3 条候选句结构") &&
+    text.includes("1. `confirm_advance`（确认 / 推进下一步）：") &&
+    text.includes("口吻参考（只学节奏与劲道，别照抄无关业务词）")
+  );
+}
+
 /**
- * 首次运行时将默认模板复制至用户持久化路径（已存在则绝不覆盖用户修改）
+ * 首次运行时将默认模板复制至用户持久化路径（用户已自定义则绝不覆盖；仅对未改动的 v0.2.0 旧默认模板自动升级至 v0.3.0）
  */
 export function ensurePersonaFile(
   targetPath,
   templatePath = DEFAULT_TEMPLATE_PERSONA_PATH
 ) {
   if (!targetPath) return templatePath;
-  if (fs.existsSync(targetPath)) {
-    return targetPath;
-  }
 
   const fallback =
     templatePath && fs.existsSync(templatePath)
       ? templatePath
       : DEFAULT_TEMPLATE_PERSONA_PATH;
 
-  if (fallback && fs.existsSync(fallback) && path.resolve(targetPath) !== path.resolve(fallback)) {
+  if (fs.existsSync(targetPath)) {
+    if (
+      fallback &&
+      fs.existsSync(fallback) &&
+      path.resolve(targetPath) !== path.resolve(fallback)
+    ) {
+      try {
+        const existing = fs.readFileSync(targetPath, "utf8");
+        if (isUntouchedLegacyV020Persona(existing)) {
+          fs.copyFileSync(fallback, targetPath);
+        }
+      } catch {
+        // 读取或升级失败时保持现有文件不动
+      }
+    }
+    return targetPath;
+  }
+
+  if (
+    fallback &&
+    fs.existsSync(fallback) &&
+    path.resolve(targetPath) !== path.resolve(fallback)
+  ) {
     try {
       fs.mkdirSync(path.dirname(targetPath), { recursive: true });
       fs.copyFileSync(fallback, targetPath);

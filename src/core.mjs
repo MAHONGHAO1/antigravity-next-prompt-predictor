@@ -19,6 +19,7 @@ export {
   isExplicitUserStep,
   isFinalPlannerResponseStep,
   truncateSingleMessage,
+  truncateTailHeavy,
 } from "./transcript.mjs";
 
 export {
@@ -30,9 +31,19 @@ export {
 
 export {
   GEMINI_MODEL,
+  MODEL_OPTIONS,
   normalizeCandidates,
   predictNextSentences,
   redactSecrets,
   resolveGeminiApiKey,
   resolveOutboundProxyUrl,
 } from "./gemini.mjs";
+
+export {
+  DEFAULT_QUICK_PHRASES,
+  DEFAULT_UI_PREFS_PATH,
+  loadUiPrefs,
+  normalizeQuickPhrases,
+  resolvePrefsPath,
+  saveUiPrefs,
+} from "./prefs.mjs";

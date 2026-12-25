@@ -12,16 +12,19 @@ import {
 import {
   DEFAULT_BRAIN_DIR,
   DEFAULT_TEMPLATE_PERSONA_PATH,
-  GEMINI_MODEL,
+  MODEL_OPTIONS,
   PROJECT_ROOT,
   ensurePersonaFile,
   getTranscriptPath,
   inspectTranscriptSummary,
   listTopLevelConversations,
+  loadUiPrefs,
   predictNextSentences,
   redactSecrets,
   resolveGeminiApiKey,
   resolvePersonaPaths,
+  resolvePrefsPath,
+  saveUiPrefs,
 } from "./core.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -33,6 +36,7 @@ export const APP_MIME_TYPE = "text/html;profile=mcp-app";
 function parseCliArgs(argv) {
   let personaArg = "";
   let defaultPersonaArg = "";
+  let prefsArg = "";
   let appHtmlPath =
     process.env.PREDICTOR_APP_HTML ||
     path.resolve(PROJECT_ROOT, "dist", "app.html");
@@ -52,6 +56,10 @@ function parseCliArgs(argv) {
       defaultPersonaArg = argv[++i];
     } else if (arg.startsWith("--default-persona=")) {
       defaultPersonaArg = arg.slice("--default-persona=".length);
+    } else if (arg === "--prefs" && argv[i + 1]) {
+      prefsArg = argv[++i];
+    } else if (arg.startsWith("--prefs=")) {
+      prefsArg = arg.slice("--prefs=".length);
     } else if (arg === "--brain-dir" && argv[i + 1]) {
       brainDir = path.resolve(argv[++i]);
     } else if (arg.startsWith("--brain-dir=")) {
@@ -63,11 +71,13 @@ function parseCliArgs(argv) {
     personaArg,
     defaultPersonaArg,
   });
+  const prefsPath = resolvePrefsPath({ prefsArg, personaPath });
 
   return {
     appHtmlPath,
     personaPath,
     defaultPersonaPath,
+    prefsPath,
     brainDir,
   };
 }
@@ -160,6 +170,7 @@ async function buildPollState(
     config.personaPath,
     config.defaultPersonaPath || DEFAULT_TEMPLATE_PERSONA_PATH
   );
+  const prefs = loadUiPrefs(config.prefsPath);
 
   return {
     conversations,
@@ -175,7 +186,9 @@ async function buildPollState(
       activeConv?.lastCompletedPlannerStepIndex ?? null,
     turnStatus: activeConv?.turnStatus || "empty",
     hasApiKey: Boolean(resolveGeminiApiKey()),
-    model: GEMINI_MODEL,
+    model: prefs.model,
+    modelOptions: MODEL_OPTIONS,
+    prefs,
     personaPath: effectivePersonaPath,
     personaFileUri: pathToFileURL(effectivePersonaPath).href,
     checkedAt: new Date().toISOString(),
@@ -189,11 +202,14 @@ export function createPredictorServer(customOpts = {}) {
     config.personaPath,
     config.defaultPersonaPath || DEFAULT_TEMPLATE_PERSONA_PATH
   );
+  if (!config.prefsPath) {
+    config.prefsPath = resolvePrefsPath({ personaPath: config.personaPath });
+  }
 
   const server = new Server(
     {
       name: "next-prompt-predictor",
-      version: "0.1.0",
+      version: "0.3.0",
     },
     {
       capabilities: {
@@ -312,9 +328,9 @@ export function createPredictorServer(customOpts = {}) {
         },
         {
           name: "app_predict_next",
-          title: "生成 3 条候选下一句",
+          title: "生成场景自适应候选下一句",
           description:
-            "仅供侧边栏前端在检测到新一轮 PLANNER_RESPONSE 完成或用户主动点击刷新时调用一次。",
+            "仅供侧边栏前端在检测到新一轮 PLANNER_RESPONSE 完成或用户主动刷新/按草稿扩写时调用一次。",
           inputSchema: {
             type: "object",
             properties: {
@@ -324,11 +340,50 @@ export function createPredictorServer(customOpts = {}) {
               forceRefresh: {
                 type: "boolean",
               },
+              model: {
+                type: "string",
+              },
+              draftHint: {
+                type: "string",
+              },
             },
             required: ["conversationId"],
           },
           annotations: {
             readOnlyHint: true,
+          },
+          _meta: {
+            ui: {
+              visibility: ["app"],
+            },
+          },
+        },
+        {
+          name: "app_save_prefs",
+          title: "保存模型与常用语偏好",
+          description:
+            "仅供侧边栏前端将模型选择与常用语键盘配置持久化到 plugin_data/ui_prefs.json。",
+          inputSchema: {
+            type: "object",
+            properties: {
+              model: {
+                type: "string",
+              },
+              quickPhrases: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    label: { type: "string" },
+                    text: { type: "string" },
+                  },
+                  required: ["label", "text"],
+                },
+              },
+            },
+          },
+          annotations: {
+            readOnlyHint: false,
           },
           _meta: {
             ui: {
@@ -399,12 +454,22 @@ export function createPredictorServer(customOpts = {}) {
         if (!conversationId) {
           throw new Error("缺少 conversationId 参数");
         }
+        const prefs = loadUiPrefs(config.prefsPath);
+        const requestedModel =
+          typeof args.model === "string" && args.model.trim()
+            ? args.model.trim()
+            : prefs.model;
+        const draftHint =
+          typeof args.draftHint === "string" ? args.draftHint : "";
         const prediction = await predictNextSentences({
           conversationId,
           brainDir: config.brainDir,
           personaPath: config.personaPath,
           defaultPersonaPath:
             config.defaultPersonaPath || DEFAULT_TEMPLATE_PERSONA_PATH,
+          model: requestedModel,
+          draftHint,
+          quickPhrases: prefs.quickPhrases,
           forceRefresh: Boolean(args.forceRefresh),
         });
         return {
@@ -412,6 +477,22 @@ export function createPredictorServer(customOpts = {}) {
           structuredContent: {
             kind: "prediction_result",
             ...prediction,
+          },
+        };
+      }
+
+      if (toolName === "app_save_prefs") {
+        const saved = saveUiPrefs(config.prefsPath, {
+          model: typeof args.model === "string" ? args.model : undefined,
+          quickPhrases: Array.isArray(args.quickPhrases)
+            ? args.quickPhrases
+            : undefined,
+        });
+        return {
+          content: [{ type: "text", text: "saved" }],
+          structuredContent: {
+            kind: "prefs_saved",
+            prefs: saved,
           },
         };
       }

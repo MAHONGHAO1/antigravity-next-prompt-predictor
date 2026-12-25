@@ -59,6 +59,17 @@ export function truncateSingleMessage(
 }
 
 /**
+ * 尾重头轻截断（30% 开头 + 70% 结尾）：用于最后一轮 AI 回复，优先保留结尾结论、选项与追问
+ */
+export function truncateTailHeavy(text, maxChars = 2400) {
+  const clean = String(text ?? "").trim();
+  if (clean.length <= maxChars) return clean;
+  const headLen = Math.floor(maxChars * 0.3);
+  const tailLen = Math.max(240, maxChars - headLen - 32);
+  return `${clean.slice(0, headLen).trimEnd()}\n…[单条过长已截断，原长 ${clean.length} 字]…\n${clean.slice(-tailLen).trimStart()}`;
+}
+
+/**
  * 判断单条 transcript 记录是否为用户显式输入
  */
 export function isExplicitUserStep(step) {
@@ -242,48 +253,56 @@ export function inspectTranscriptSummary(transcriptPath) {
   }
 }
 
-function buildTurnsFromSteps(steps, maxCharsPerMessage) {
+function buildTurnsFromSteps(steps) {
   const messages = [];
   let userStepCount = 0;
+  let sawSystemSinceAssistant = false;
 
   for (const step of steps) {
+    if (step?.source === "SYSTEM") {
+      if (messages[messages.length - 1]?.role === "assistant") {
+        sawSystemSinceAssistant = true;
+      }
+      continue;
+    }
+
     if (isExplicitUserStep(step)) {
       const text = cleanUserRequestText(step.content);
       if (!text) continue;
       userStepCount += 1;
-      const truncated = truncateSingleMessage(text, maxCharsPerMessage);
+      sawSystemSinceAssistant = false;
       const prev = messages[messages.length - 1];
       if (prev && prev.role === "user") {
-        prev.text = truncateSingleMessage(
-          `${prev.text}\n${truncated}`,
-          maxCharsPerMessage
-        );
+        prev.text = `${prev.text}\n${text}`;
         prev.stepIndex = step.step_index;
       } else {
         messages.push({
           role: "user",
           stepIndex: step.step_index,
-          text: truncated,
+          text,
         });
       }
     } else if (isFinalPlannerResponseStep(step)) {
       const text = cleanModelReplyText(step.content);
       if (!text) continue;
-      const truncated = truncateSingleMessage(text, maxCharsPerMessage);
       const prev = messages[messages.length - 1];
       if (prev && prev.role === "assistant") {
-        prev.text = truncateSingleMessage(
-          `${prev.text}\n${truncated}`,
-          maxCharsPerMessage
-        );
-        prev.stepIndex = step.step_index;
+        if (sawSystemSinceAssistant) {
+          // 后台任务/系统消息唤醒后的新最终回复：直接替换先前的过渡等待废话
+          prev.text = text;
+          prev.stepIndex = step.step_index;
+        } else {
+          prev.text = `${prev.text}\n${text}`;
+          prev.stepIndex = step.step_index;
+        }
       } else {
         messages.push({
           role: "assistant",
           stepIndex: step.step_index,
-          text: truncated,
+          text,
         });
       }
+      sawSystemSinceAssistant = false;
     }
   }
 
@@ -319,6 +338,41 @@ function buildTurnsFromSteps(steps, maxCharsPerMessage) {
   return { turns, userStepCount };
 }
 
+function readInitialUserGoal(fd, fileSize) {
+  try {
+    const headSize = Math.min(fileSize, 16 * 1024);
+    const headText = readChunkUtf8(fd, 0, headSize);
+    const steps = parseJsonLinesSafe(headText, false);
+    for (const s of steps) {
+      if (isExplicitUserStep(s)) {
+        const cleaned = cleanUserRequestText(s.content);
+        if (cleaned) {
+          return truncateSingleMessage(cleaned, 360);
+        }
+      }
+    }
+  } catch {
+    // 忽略读取首条目标异常
+  }
+  return "";
+}
+
+function collectUserStyleSamples(allTurns, maxSamples = 6) {
+  const seen = new Set();
+  const samples = [];
+  for (let i = allTurns.length - 1; i >= 0; i--) {
+    const raw = String(allTurns[i]?.userText || "").trim();
+    if (!raw || raw.length < 2 || raw.length > 64) continue;
+    if (raw.includes("\n") || raw.includes("```")) continue;
+    if (/^(?:\/|PS\s|\$\s|>|https?:\/\/)/i.test(raw)) continue;
+    if (seen.has(raw)) continue;
+    seen.add(raw);
+    samples.push(raw);
+    if (samples.length >= maxSamples) break;
+  }
+  return samples;
+}
+
 /**
  * 隐私裁剪核心函数（尾部逆向分块读取，避免长对话全量读盘卡住事件循环）：
  * 只提取最近 maxTurns（默认 5）轮的「用户显式消息 + AI 最终回复纯文本」
@@ -334,14 +388,16 @@ export function extractRecentDialogueTurns(
   const fd = fs.openSync(transcriptPath, "r");
   let bestResult = { turns: [], userStepCount: 0 };
   let bytesReadWindow = 0;
+  let initialUserGoal = "";
 
   try {
+    initialUserGoal = readInitialUserGoal(fd, stat.size);
     for (const targetSize of windowSizes) {
       const readSize = Math.min(stat.size, targetSize);
       const offset = stat.size - readSize;
       const chunk = readChunkUtf8(fd, offset, readSize);
       const steps = parseJsonLinesSafe(chunk, offset > 0);
-      bestResult = buildTurnsFromSteps(steps, maxCharsPerMessage);
+      bestResult = buildTurnsFromSteps(steps);
       bytesReadWindow = readSize;
 
       // 凑够 maxTurns + 1 个用户提问或已读到文件头即停止扩读
@@ -353,7 +409,29 @@ export function extractRecentDialogueTurns(
     fs.closeSync(fd);
   }
 
-  const recentTurns = bestResult.turns.slice(-maxTurns);
+  const userStyleSamples = collectUserStyleSamples(bestResult.turns, 6);
+  const rawRecentTurns = bestResult.turns.slice(-maxTurns);
+  const latestAssistantMaxChars = Math.max(maxCharsPerMessage, 2200);
+  const olderAssistantMaxChars = Math.min(maxCharsPerMessage, 800);
+
+  const recentTurns = rawRecentTurns.map((t, idx) => {
+    const isLatestTurn = idx === rawRecentTurns.length - 1;
+    const userText = t.userText
+      ? truncateSingleMessage(t.userText, maxCharsPerMessage)
+      : "";
+    const assistantText = t.assistantText
+      ? isLatestTurn
+        ? truncateTailHeavy(t.assistantText, latestAssistantMaxChars)
+        : truncateSingleMessage(t.assistantText, olderAssistantMaxChars)
+      : "";
+    return {
+      userStepIndex: t.userStepIndex,
+      userText,
+      assistantStepIndex: t.assistantStepIndex,
+      assistantText,
+    };
+  });
+
   const lastAssistantStepIndex =
     [...recentTurns]
       .reverse()
@@ -367,6 +445,8 @@ export function extractRecentDialogueTurns(
 
   return {
     turns: recentTurns,
+    initialUserGoal,
+    userStyleSamples,
     totalTurnsFound: bestResult.turns.length,
     lastAssistantStepIndex,
     lastUserStepIndex,

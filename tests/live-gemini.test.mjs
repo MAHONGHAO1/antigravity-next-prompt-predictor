@@ -44,7 +44,7 @@ test("live: 已安装插件真实读取本地 brain 并调用 Gemini 3.1 Flash-L
   assert.ok(fs.existsSync(installedServer), "请先运行 npm run install:plugin");
 
   const client = new Client(
-    { name: "npp-live-smoke", version: "0.2.0" },
+    { name: "npp-live-smoke", version: "0.3.0" },
     { capabilities: {} }
   );
   const transport = new StdioClientTransport({
@@ -81,7 +81,7 @@ test("live: 已安装插件真实读取本地 brain 并调用 Gemini 3.1 Flash-L
 
     const pred = predRes.structuredContent;
     assert.equal(pred.model, GEMINI_MODEL);
-    assert.equal(pred.candidates.length, 3);
+    assert.ok(pred.candidates.length >= 3 && pred.candidates.length <= 4);
     assert.ok(!JSON.stringify(predRes).includes(apiKey), "严禁泄漏 API Key");
 
     const cachedRes = await client.callTool({

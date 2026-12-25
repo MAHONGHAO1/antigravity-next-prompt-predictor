@@ -18,13 +18,35 @@ import {
 
 export const GEMINI_MODEL = "gemini-3.1-flash-lite-preview";
 
+export const MODEL_OPTIONS = [
+  {
+    id: "gemini-3.1-flash-lite-preview",
+    label: "Flash-Lite 3.1 · 极速",
+  },
+  {
+    id: "gemini-3.5-flash-lite",
+    label: "Flash-Lite 3.5 · 轻量",
+    fallbackId: "gemini-3.1-flash-lite-preview",
+  },
+  {
+    id: "gemini-helium",
+    label: "Helium (Flash) · 更准",
+    fallbackId: "gemini-3-flash-preview",
+  },
+];
+
 const PROXY_CONNECT_TIMEOUT_MS = 2000;
 const UPSTREAM_REQUEST_TIMEOUT_MS = 16_000;
 
-const SLOT_SPECS = [
-  { kind: "confirm_advance", label: "确认 / 推进下一步" },
-  { kind: "challenge_evidence", label: "挑刺 / 追问证据或边界" },
-  { kind: "correct_scope", label: "纠偏 / 收束范围" },
+const DEFAULT_RANK_LABELS = ["首推下一步", "备选追问", "备选动作", "备选收束"];
+
+const SCENE_ENUM = [
+  "answer_choice",
+  "next_unfinished_step",
+  "verify_or_probe",
+  "trim_or_redirect",
+  "wrap_up",
+  "draft_expand",
 ];
 
 // 内存结果缓存：同一会话同一 anchorStep 且画像文件未改动时不重复消耗配额
@@ -212,10 +234,18 @@ function sendHttpsViaConnectProxy(
       reject(wrapped);
     };
 
-    // 阶段 1：代理 TCP 连接与 CONNECT 200 握手（2 秒快退）
-    socket.setTimeout(connectTimeoutMs, () =>
-      fail(makeStagedError("Proxy connect timeout", "proxy_connect"))
+    // 单一 timeout 监听器读取当前 stage，避免代理 CONNECT 超时闭包污染上游请求超时归因
+    socket.on("timeout", () =>
+      fail(
+        makeStagedError(
+          stage === "proxy_connect"
+            ? "Proxy connect timeout"
+            : "Upstream HTTPS timeout via proxy",
+          stage
+        )
+      )
     );
+    socket.setTimeout(connectTimeoutMs);
     socket.on("error", (err) => fail(makeStagedError(err.message, stage)));
 
     socket.once("connect", () => {
@@ -251,9 +281,7 @@ function sendHttpsViaConnectProxy(
 
         // 阶段 2：隧道已建通，进入上游 TLS + Gemini 生成响应计时（失败不二次直连干等）
         stage = "upstream_request";
-        socket.setTimeout(upstreamTimeoutMs, () =>
-          fail(makeStagedError("Upstream HTTPS timeout via proxy", "upstream_request"))
-        );
+        socket.setTimeout(upstreamTimeoutMs);
 
         const tlsSocket = tls.connect({
           socket,
@@ -380,6 +408,20 @@ function sanitizeCandidateLine(raw) {
   return s;
 }
 
+function sanitizeTag(raw, idx) {
+  const cleaned = String(raw ?? "")
+    .replace(/[\r\n*#`★☆]/g, "")
+    .trim();
+  if (!cleaned) return DEFAULT_RANK_LABELS[idx] || `备选 ${idx + 1}`;
+  return cleaned.length > 10 ? cleaned.slice(0, 10) : cleaned;
+}
+
+const LEGACY_KIND_LABELS = {
+  confirm_advance: "确认 / 推进下一步",
+  challenge_evidence: "挑刺 / 追问证据或边界",
+  correct_scope: "纠偏 / 收束范围",
+};
+
 export function normalizeCandidates(rawParsed) {
   const list = Array.isArray(rawParsed?.candidates)
     ? rawParsed.candidates
@@ -387,29 +429,78 @@ export function normalizeCandidates(rawParsed) {
       ? rawParsed
       : [];
 
-  return SLOT_SPECS.map((slot, idx) => {
-    const matched =
-      list.find((item) => item && item.kind === slot.kind) || list[idx] || {};
-    const text = sanitizeCandidateLine(matched.text || "");
-    if (!text) {
-      throw new Error(`模型返回的第 ${idx + 1} 条候选句为空`);
-    }
-    return {
-      kind: slot.kind,
-      label: slot.label,
+  const normalized = [];
+  const seenTexts = new Set();
+
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    if (!item || typeof item !== "object") continue;
+    const text = sanitizeCandidateLine(item.text || "");
+    if (!text) continue;
+    const dedupeKey = text.toLowerCase();
+    if (seenTexts.has(dedupeKey)) continue;
+    seenTexts.add(dedupeKey);
+
+    const outIdx = normalized.length;
+    const rawTag =
+      typeof item.tag === "string" && item.tag.trim()
+        ? item.tag.trim()
+        : typeof item.label === "string" && item.label.trim()
+          ? item.label.trim()
+          : item.kind && LEGACY_KIND_LABELS[item.kind]
+            ? LEGACY_KIND_LABELS[item.kind]
+            : DEFAULT_RANK_LABELS[outIdx] || `备选 ${outIdx + 1}`;
+
+    const cleanTag =
+      item.kind && LEGACY_KIND_LABELS[item.kind] && !item.tag
+        ? rawTag
+        : sanitizeTag(rawTag, outIdx);
+
+    const label =
+      outIdx === 0 && !item.kind?.startsWith("confirm_")
+        ? `★ ${cleanTag}`
+        : cleanTag;
+
+    normalized.push({
+      kind: item.kind || `rank_${outIdx + 1}`,
+      label,
       text,
-    };
-  });
+    });
+    if (normalized.length >= 4) break;
+  }
+
+  if (normalized.length < 3) {
+    throw new Error(`模型返回的有效不重复候选句不足 3 条（实际 ${normalized.length} 条）`);
+  }
+
+  return normalized;
+}
+
+function stripLegacyFixedSlots(personaPrompt) {
+  return String(personaPrompt ?? "")
+    .replace(/##\s*每次必须输出的\s*3\s*条候选句结构[\s\S]*?(?=\n##\s|$)/g, "")
+    .trim();
+}
+
+function resolveFallbackModel(selectedModel) {
+  const entry = MODEL_OPTIONS.find((m) => m.id === selectedModel);
+  if (entry?.fallbackId && entry.fallbackId !== selectedModel) {
+    return entry.fallbackId;
+  }
+  return "";
 }
 
 /**
- * 调用 gemini-3.1-flash-lite-preview (v1beta) 生成 3 条候选下一句
+ * 调用选定的 Gemini 模型 (v1beta) 生成 3~4 条按概率排序的场景自适应候选下一句（或按草稿关键词扩写）
  */
 export async function predictNextSentences({
   conversationId,
   brainDir = DEFAULT_BRAIN_DIR,
   personaPath = DEFAULT_TEMPLATE_PERSONA_PATH,
   defaultPersonaPath = DEFAULT_TEMPLATE_PERSONA_PATH,
+  model = "",
+  draftHint = "",
+  quickPhrases = [],
   forceRefresh = false,
   customTransport = null,
 } = {}) {
@@ -435,6 +526,10 @@ export async function predictNextSentences({
   } catch {
     throw new Error(`无法读取个人沟通画像文件: ${resolvedPersonaPath}`);
   }
+  personaPrompt = stripLegacyFixedSlots(personaPrompt);
+
+  const requestedModel = String(model || "").trim() || GEMINI_MODEL;
+  const trimmedDraft = String(draftHint || "").trim().slice(0, 240);
 
   const extracted = extractRecentDialogueTurns(transcriptPath, {
     maxTurns: MAX_TURNS,
@@ -452,9 +547,9 @@ export async function predictNextSentences({
     extracted.lastUserStepIndex ?? -1,
     0
   );
-  const cacheKey = `${conversationId}:${anchorStep}:${Math.trunc(personaMtimeMs)}`;
+  const cacheKey = `${conversationId}:${anchorStep}:${Math.trunc(personaMtimeMs)}:${requestedModel}`;
 
-  if (!forceRefresh && predictionCache.has(cacheKey)) {
+  if (!forceRefresh && !trimmedDraft && predictionCache.has(cacheKey)) {
     return {
       ...predictionCache.get(cacheKey),
       fromCache: true,
@@ -462,18 +557,66 @@ export async function predictNextSentences({
   }
 
   const contextBlock = buildDialogueContextBlock(extracted.turns);
-  const refreshDirective = forceRefresh
-    ? `\n\n【换一批要求】：这是我主动点击「换一批」（刷新序号 ${Date.now() % 10000}），请保持 3 个固定槽位不变，但换一组切入点更犀利、措辞不同于常规套话的真人短句。`
-    : "";
+  const initialGoal = String(extracted.initialUserGoal || "").trim();
+  const latestUserText =
+    extracted.turns[extracted.turns.length - 1]?.userText || "";
+  const showInitialGoal =
+    Boolean(initialGoal) && initialGoal !== latestUserText;
 
-  const userPrompt =
-    `下面是最近 ${extracted.turns.length} 轮「我（用户）与 AI 助手」的纯文本对话摘录（已剔除所有工具调用与系统日志）：\n\n` +
-    `${contextBlock}\n\n` +
-    `请紧扣最后一轮对话的具体上下文，严格站在「我（用户）」的口吻预测我接下来最想发给 AI 助手的 3 句话，分别对应：\n` +
-    `1. confirm_advance（确认 / 推进下一步）\n` +
-    `2. challenge_evidence（挑刺 / 追问证据或边界）\n` +
-    `3. correct_scope（纠偏 / 收束范围）` +
-    refreshDirective;
+  const styleSamples = Array.isArray(extracted.userStyleSamples)
+    ? extracted.userStyleSamples
+    : [];
+
+  const sections = [];
+  if (showInitialGoal) {
+    sections.push(`<initial_goal>\n${initialGoal}\n</initial_goal>`);
+  }
+  if (styleSamples.length > 0) {
+    sections.push(
+      `<user_real_style_samples>\n` +
+        styleSamples.map((s) => `- ${s}`).join("\n") +
+        `\n</user_real_style_samples>`
+    );
+  }
+  sections.push(
+    `<recent_dialogue count="${extracted.turns.length}">\n${contextBlock}\n</recent_dialogue>`
+  );
+
+  if (Array.isArray(quickPhrases) && quickPhrases.length > 0) {
+    const phraseSummary = quickPhrases
+      .map((p) => (p?.label ? `${p.label}（${p.text || p.label}）` : ""))
+      .filter(Boolean)
+      .join(" / ");
+    if (phraseSummary) {
+      sections.push(
+        `<quick_keypad_phrases>\n${phraseSummary}\n</quick_keypad_phrases>`
+      );
+    }
+  }
+
+  let taskDirective;
+  if (trimmedDraft) {
+    sections.push(`<draft_hint>\n${trimmedDraft}\n</draft_hint>`);
+    taskDirective =
+      `【草稿扩写模式】：我正在输入框写了半截关键词或草稿 <draft_hint>。\n` +
+      `请结合 <recent_dialogue> 上下文与我的真实口吻（参考 <user_real_style_samples>），把 <draft_hint> 扩写成 **4 条**可以直接发送的完整短句（按最贴合我原意从高到低排序，第 1 条最直给，第 2–4 条给出不同侧重点如要证据/收束范围/直接拍板）。\n` +
+      `scene 固定输出 "draft_expand"；每条 tag 用 2–6 个中文字标注角度（如"直白扩写""追问验证""收束范围"）。`;
+  } else {
+    const refreshDirective = forceRefresh
+      ? `\n（主动点击了「换一批」序号 ${Date.now() % 10000}：请换一组更犀利、切入点不同的具体短句，避免重复常规套话。）`
+      : "";
+    taskDirective =
+      `请像 Claude Code 的 Prompt Suggestion 一样，只做一件事：紧扣最后一轮对话，判断我（用户）**此刻最可能敲进输入框发给 AI 的 4 句话**，按真实发生概率从高到低排序（第 1 条必须通过测试：“我刚想敲这句！”）。\n` +
+      `规则：\n` +
+      `1. 先判断 scene（五选一）：answer_choice（AI 刚提了选项或提问，直接点名具体方案名，绝不说“选1/方案A”）、next_unfinished_step（<initial_goal> 或刚才请求还有未做完的步骤）、verify_or_probe（刚改完代码或给了结论，需要跑验证或追问未经证实的假设）、trim_or_redirect（方案过度设计或答偏了）、wrap_up（已验证收尾，提交或推进下一步）。\n` +
+      `2. 严禁重复 <quick_keypad_phrases> 里已经放在底部键盘上的泛泛万金油（如单写“继续”“review一下”），必须点名本轮对话里的具体文件、模块、选项、命令或现象！\n` +
+      `3. 严禁 AI 腔、礼貌客套（“好的谢谢/辛苦了”）、无意义夸奖（“干得漂亮”）、编号/加粗/换行；每条中文控制在 **4～26 个字**（英文 2～14 词），像真人顺手敲出来的一句话。\n` +
+      `4. 严格匹配我的真实语速、直白度与语言（中文对话出中文，英文对话出英文），参考 <user_real_style_samples> 的节奏但绝不照搬无关旧话题。\n` +
+      `5. 每条附一个 2–6 字短 tag（例如："直接拍板""追问证据""收束范围""验证边界""收尾提交"），4 条角度要明显错开。` +
+      refreshDirective;
+  }
+
+  const userPrompt = `${sections.join("\n\n")}\n\n${taskDirective}`;
 
   const requestBody = {
     systemInstruction: {
@@ -486,45 +629,56 @@ export async function predictNextSentences({
       },
     ],
     generationConfig: {
-      temperature: forceRefresh ? 0.75 : 0.45,
-      maxOutputTokens: 512,
+      temperature: forceRefresh ? 0.72 : 0.35,
+      maxOutputTokens: 640,
       responseMimeType: "application/json",
       responseSchema: {
         type: "OBJECT",
         properties: {
+          scene: {
+            type: "STRING",
+            enum: SCENE_ENUM,
+          },
           candidates: {
             type: "ARRAY",
             items: {
               type: "OBJECT",
               properties: {
-                kind: {
+                tag: {
                   type: "STRING",
-                  enum: [
-                    "confirm_advance",
-                    "challenge_evidence",
-                    "correct_scope",
-                  ],
                 },
                 text: {
                   type: "STRING",
                 },
               },
-              required: ["kind", "text"],
+              required: ["tag", "text"],
             },
           },
         },
-        required: ["candidates"],
+        required: ["scene", "candidates"],
       },
     },
   };
 
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
+  let usedModel = requestedModel;
+  let endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${usedModel}:generateContent`;
 
   let httpRes;
   try {
     httpRes = customTransport
-      ? await customTransport(endpoint, requestBody)
+      ? await customTransport(endpoint, requestBody, usedModel)
       : await postGeminiJson(endpoint, apiKey, requestBody);
+
+    if (httpRes.statusCode === 404) {
+      const fallbackModel = resolveFallbackModel(usedModel);
+      if (fallbackModel) {
+        usedModel = fallbackModel;
+        endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${usedModel}:generateContent`;
+        httpRes = customTransport
+          ? await customTransport(endpoint, requestBody, usedModel)
+          : await postGeminiJson(endpoint, apiKey, requestBody);
+      }
+    }
   } catch (err) {
     throw new Error(
       `调用 Gemini 接口网络异常：${redactSecrets(err?.message || err, [apiKey])}`
@@ -562,10 +716,18 @@ export async function predictNextSentences({
   }
 
   const candidates = normalizeCandidates(parsedOutput);
+  const scene =
+    typeof parsedOutput?.scene === "string" && SCENE_ENUM.includes(parsedOutput.scene)
+      ? parsedOutput.scene
+      : trimmedDraft
+        ? "draft_expand"
+        : "next_unfinished_step";
 
   const result = {
     conversationId,
-    model: GEMINI_MODEL,
+    model: usedModel,
+    scene,
+    isDraftExpand: Boolean(trimmedDraft),
     basedOnStepIndex: anchorStep,
     latestStepIndex: summary?.latestStepIndex ?? anchorStep,
     turnCountUsed: extracted.turns.length,
@@ -574,11 +736,13 @@ export async function predictNextSentences({
     fromCache: false,
   };
 
-  if (predictionCache.size >= MAX_CACHE_ENTRIES) {
-    const oldestKey = predictionCache.keys().next().value;
-    if (oldestKey) predictionCache.delete(oldestKey);
+  if (!trimmedDraft) {
+    if (predictionCache.size >= MAX_CACHE_ENTRIES) {
+      const oldestKey = predictionCache.keys().next().value;
+      if (oldestKey) predictionCache.delete(oldestKey);
+    }
+    predictionCache.set(cacheKey, result);
   }
-  predictionCache.set(cacheKey, result);
 
   return result;
 }

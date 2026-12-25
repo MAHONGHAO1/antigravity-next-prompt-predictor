@@ -7,8 +7,10 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import {
+  DEFAULT_QUICK_PHRASES,
   DEFAULT_TEMPLATE_PERSONA_PATH,
   GEMINI_MODEL,
+  MODEL_OPTIONS,
   PROJECT_ROOT,
   getTranscriptPath,
   inspectTranscriptSummary,
@@ -96,6 +98,11 @@ async function buildFixturePollState(
     turnStatus: activeConv?.turnStatus || "empty",
     hasApiKey: true,
     model: GEMINI_MODEL,
+    modelOptions: MODEL_OPTIONS,
+    prefs: {
+      model: GEMINI_MODEL,
+      quickPhrases: DEFAULT_QUICK_PHRASES.map((p) => ({ ...p })),
+    },
     personaPath: DEFAULT_TEMPLATE_PERSONA_PATH,
     personaFileUri: pathToFileURL(DEFAULT_TEMPLATE_PERSONA_PATH).href,
     checkedAt: new Date().toISOString(),
@@ -281,6 +288,10 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
   );
 
   const brainDir = createFixtureBrainDir();
+  const mockPrefs = {
+    model: GEMINI_MODEL,
+    quickPhrases: DEFAULT_QUICK_PHRASES.map((p) => ({ ...p })),
+  };
   const initState = await buildFixturePollState(brainDir);
   assert.equal(initState.activeConversationId, FIXTURE_IDS.mainReady);
 
@@ -309,40 +320,53 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
               selectedConversationId: args?.selectedConversationId || "",
               followLatest: args?.followLatest !== false,
             });
+            state.model = mockPrefs.model;
+            state.prefs = mockPrefs;
             result = {
               content: [{ type: "text", text: "ok" }],
               structuredContent: { kind: "poll_state", ...state },
             };
+          } else if (name === "app_save_prefs") {
+            if (typeof args?.model === "string" && args.model.trim()) {
+              mockPrefs.model = args.model.trim();
+            }
+            if (Array.isArray(args?.quickPhrases) && args.quickPhrases.length > 0) {
+              mockPrefs.quickPhrases = args.quickPhrases;
+            }
+            result = {
+              content: [{ type: "text", text: "saved" }],
+              structuredContent: { kind: "prefs_saved", prefs: mockPrefs },
+            };
           } else if (name === "app_predict_next") {
             const convId = args?.conversationId;
+            const draftHint = String(args?.draftHint || "").trim();
+            const isDraftExpand = Boolean(draftHint);
             result = {
               content: [{ type: "text", text: "predicted" }],
               structuredContent: {
                 kind: "prediction_result",
                 conversationId: convId,
-                model: GEMINI_MODEL,
+                model: args?.model || mockPrefs.model,
+                scene: isDraftExpand ? "draft_expand" : "verify_or_probe",
+                isDraftExpand,
                 basedOnStepIndex: 34,
                 latestStepIndex: 34,
                 turnCountUsed: 5,
                 generatedAt: new Date().toISOString(),
                 fromCache: false,
-                candidates: [
-                  {
-                    kind: "confirm_advance",
-                    label: "确认 / 推进下一步",
-                    text: "按这个最小方案直接改，跑完贴输出。",
-                  },
-                  {
-                    kind: "challenge_evidence",
-                    label: "挑刺 / 追问证据或边界",
-                    text: "这处边界你实测过了吗？把报错或日志贴出来。",
-                  },
-                  {
-                    kind: "correct_scope",
-                    label: "纠偏 / 收束范围",
-                    text: "先别动无关文件，只改这一个模块。",
-                  },
-                ],
+                candidates: isDraftExpand
+                  ? [
+                      { kind: "rank_1", label: "★ 直白扩写", text: `关于${draftHint}，按最小方案加个兜底。` },
+                      { kind: "rank_2", label: "追问证据", text: `${draftHint}现在实测怎么表现？贴日志。` },
+                      { kind: "rank_3", label: "收束范围", text: `只处理${draftHint}这一处，别改别的。` },
+                      { kind: "rank_4", label: "补齐验证", text: `给${draftHint}补一条离线测试。` },
+                    ]
+                  : [
+                      { kind: "rank_1", label: "★ 直接拍板", text: "按这个最小方案改，跑完贴输出。" },
+                      { kind: "rank_2", label: "追问边界", text: "这处断网或没权限时会怎样？" },
+                      { kind: "rank_3", label: "收束范围", text: "先别动无关文件，只改这一个模块。" },
+                      { kind: "rank_4", label: "核对清单", text: "测完把改动清单贴一下直接 commit。" },
+                    ],
               },
             };
           } else {
@@ -513,7 +537,7 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
           inputVal: document.getElementById("composer-input")?.value || "",
         };
       })()`);
-      if (readySnapshot.cardCount === 3 && readySnapshot.statusText.startsWith("基于 step #")) {
+      if (readySnapshot.cardCount === 4 && readySnapshot.statusText.startsWith("基于 step #")) {
         break;
       }
       await wait(150);
@@ -521,12 +545,12 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
 
     assert.equal(readySnapshot.selectVal, FIXTURE_IDS.mainReady);
     assert.ok(readySnapshot.statusText.includes("已绑定"));
-    assert.equal(readySnapshot.optionCount, 3); // 2 顶层会话 + 末尾可选自动跟随
-    assert.equal(readySnapshot.cardCount, 3);
+    assert.equal(readySnapshot.optionCount, 3);
+    assert.equal(readySnapshot.cardCount, 4);
     assert.equal(readySnapshot.activeIdx, 0);
     assert.equal(readySnapshot.inputVal, readySnapshot.cardTexts[0]);
 
-    // 物理防闪烁验证：跨越自动轮询 + 3 次 Tab 切换 DOM 节点不被重建
+    // 物理防闪烁验证：跨越自动轮询 + 4 次 Tab 切换 DOM 节点不被重建
     await evalIframe(`document.querySelectorAll(".card")[0].__stableToken = "keep_alive";`);
     const beforePolls = await evalHost(
       "window.__e2e.toolCalls.filter(c => c.name === 'app_poll_state').length"
@@ -537,7 +561,7 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
     );
     assert.ok(afterPolls > beforePolls);
 
-    for (const expectedIdx of [1, 2, 0]) {
+    for (const expectedIdx of [1, 2, 3, 0]) {
       const snap = await evalIframe(`(() => {
         document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
         const cards = [...document.querySelectorAll(".card")];
@@ -552,12 +576,15 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
       assert.equal(snap.stableToken, "keep_alive");
     }
 
-    // Ctrl+Enter 直发
-    await evalIframe(`
-      document.getElementById("composer-input").dispatchEvent(
-        new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true })
-      );
-    `);
+    // 6 键常用语键盘：单击直接发送，且不清空输入框已有草稿
+    const keyCount = await evalIframe(`document.querySelectorAll("#keypad-grid .key-btn").length`);
+    assert.equal(keyCount, 6);
+    await evalIframe(`(() => {
+      const input = document.getElementById("composer-input");
+      input.value = "断网超时";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      document.querySelectorAll("#keypad-grid .key-btn")[0].click();
+    })()`);
     let sentMsgs = [];
     for (let i = 0; i < 30; i++) {
       sentMsgs = await evalHost("window.__e2e.sentMessages");
@@ -565,9 +592,78 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
       await wait(100);
     }
     assert.equal(sentMsgs.length, 1);
-    assert.equal(sentMsgs[0]?.content?.[0]?.text, readySnapshot.cardTexts[0]);
+    assert.equal(sentMsgs[0]?.content?.[0]?.text, "继续");
+    const afterQuickPhraseDraft = await evalIframe(`({
+      inputVal: document.getElementById("composer-input").value,
+      refreshLabel: document.getElementById("btn-refresh").textContent,
+    })`);
+    assert.equal(afterQuickPhraseDraft.inputVal, "断网超时", "单击常用语直发不应清空草稿");
+    assert.equal(afterQuickPhraseDraft.refreshLabel, "按草稿扩写");
 
-    // 切换预览到另一会话 -> 禁用直发 + 显示改绑按钮 -> 点击改绑恢复直发
+    // 按草稿扩写验证
+    await evalIframe(`document.getElementById("btn-refresh").click();`);
+    let expandCall = null;
+    for (let i = 0; i < 30; i++) {
+      expandCall = await evalHost(
+        "window.__e2e.toolCalls.find(c => c.name === 'app_predict_next' && c.args?.draftHint === '断网超时') || null"
+      );
+      if (expandCall) break;
+      await wait(100);
+    }
+    assert.ok(expandCall, "应调用 app_predict_next 并传入 draftHint");
+
+    // 顶栏模型切换 -> 调 app_save_prefs 并用新模型重新预测
+    await evalIframe(`(() => {
+      const ms = document.getElementById("model-select");
+      ms.value = "gemini-helium";
+      ms.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    let modelSaveCall = null;
+    for (let i = 0; i < 30; i++) {
+      modelSaveCall = await evalHost(
+        "window.__e2e.toolCalls.find(c => c.name === 'app_save_prefs' && c.args?.model === 'gemini-helium') || null"
+      );
+      if (modelSaveCall) break;
+      await wait(100);
+    }
+    assert.ok(modelSaveCall, "切换模型应持久化调用 app_save_prefs");
+
+    // 内联自定义常用语验证
+    await evalIframe(`(() => {
+      document.getElementById("btn-edit-keypad").click();
+      const firstRow = document.querySelector(".keypad-edit-row");
+      firstRow.querySelector('[data-role="label"]').value = "跑单测";
+      firstRow.querySelector('[data-role="text"]').value = "跑一下单测贴输出。";
+      document.getElementById("btn-keypad-save").click();
+    })()`);
+    let keyLabel = "";
+    for (let i = 0; i < 30; i++) {
+      keyLabel = await evalIframe(
+        `document.querySelectorAll("#keypad-grid .key-btn")[0]?.textContent || ""`
+      );
+      if (keyLabel === "跑单测") break;
+      await wait(100);
+    }
+    assert.equal(keyLabel, "跑单测", "保存常用语后键盘按钮应即时更新");
+
+    // Ctrl+Enter 直发
+    await evalIframe(`(() => {
+      const input = document.getElementById("composer-input");
+      input.value = "CtrlEnter直发";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true })
+      );
+    })()`);
+    for (let i = 0; i < 30; i++) {
+      sentMsgs = await evalHost("window.__e2e.sentMessages");
+      if (sentMsgs.length >= 2) break;
+      await wait(100);
+    }
+    assert.equal(sentMsgs.length, 2);
+    assert.equal(sentMsgs[1]?.content?.[0]?.text, "CtrlEnter直发");
+
+    // 切换预览到另一会话 -> 禁用直发 + 常用语单击安全退化（绝不误发）
     await evalIframe(`(() => {
       const sel = document.getElementById("session-select");
       sel.value = ${JSON.stringify(FIXTURE_IDS.mainAltRunning)};
@@ -588,6 +684,13 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
     assert.equal(guardSnap.bannerVisible, true);
     assert.equal(guardSnap.rebindVisible, true);
 
+    await evalIframe(`document.querySelectorAll("#keypad-grid .key-btn")[0].click();`);
+    await wait(180);
+    sentMsgs = await evalHost("window.__e2e.sentMessages");
+    assert.equal(sentMsgs.length, 2, "防串台保护下点击常用语绝不得误发到其他对话");
+    const fallbackInput = await evalIframe(`document.getElementById("composer-input").value`);
+    assert.equal(fallbackInput, "跑一下单测贴输出。", "防串台下点击常用语应退化为填入输入框");
+
     const afterRebind = await evalIframe(`(() => {
       document.getElementById("btn-rebind-window").click();
       const input = document.getElementById("composer-input");
@@ -603,7 +706,7 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
 
     assert.equal(exceptions.length, 0, exceptions.join("\n"));
     console.log(
-      `[browser-e2e] 通过（离线夹具）: ${path.basename(browserPath)} | 0 异常 | 默认锁定 | 轮询与Tab零DOM重建 | 直发与防串台改绑正常`
+      `[browser-e2e] 通过（v0.3.0 离线夹具）: ${path.basename(browserPath)} | 0 异常 | 4卡自适应+零重建 | 6键单击直发+自定义 | 草稿扩写+模型切换 | 防串台安全回退正常`
     );
   } finally {
     iframeCdp?.close();

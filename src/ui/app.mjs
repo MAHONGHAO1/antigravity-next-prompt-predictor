@@ -6,7 +6,38 @@ import {
 
 const POLL_INTERVAL_MS = 2500;
 
+const FALLBACK_MODEL_OPTIONS = [
+  { id: "gemini-3.1-flash-lite-preview", label: "Flash-Lite 3.1 · 极速" },
+  { id: "gemini-3.5-flash-lite", label: "Flash-Lite 3.5 · 轻量" },
+  { id: "gemini-helium", label: "Helium (Flash) · 更准" },
+];
+
+const DEFAULT_QUICK_PHRASES = [
+  { label: "继续", text: "继续" },
+  {
+    label: "Review 改动",
+    text: "把刚才的改动自己 review 一遍，看看有没有边界问题或漏掉的地方。",
+  },
+  {
+    label: "跑测试贴结果",
+    text: "本机实测跑一遍测试，把真实输出贴出来看一下。",
+  },
+  {
+    label: "说人话讲重点",
+    text: "说人话，直接讲核心结论和要怎么改，别堆术语。",
+  },
+  {
+    label: "只改这处别加戏",
+    text: "只改这一处，别动无关文件，也别加没要求的配置和抽象。",
+  },
+  {
+    label: "核对并 commit",
+    text: "按规矩核对一遍变更清单和测试结果，没问题就 commit 掉。",
+  },
+];
+
 const elSelect = document.getElementById("session-select");
+const elModelSelect = document.getElementById("model-select");
 const elBtnRefresh = document.getElementById("btn-refresh");
 const elBtnPersona = document.getElementById("btn-persona");
 const elStatusDot = document.getElementById("status-dot");
@@ -18,20 +49,21 @@ const elGuardText = document.getElementById("guard-text");
 const elBtnRebindWindow = document.getElementById("btn-rebind-window");
 const elBtnSend = document.getElementById("btn-send");
 const elBtnCopy = document.getElementById("btn-copy");
+const elKeypadGrid = document.getElementById("keypad-grid");
+const elKeypadEditor = document.getElementById("keypad-editor");
+const elBtnEditKeypad = document.getElementById("btn-edit-keypad");
 const elToast = document.getElementById("toast-msg");
 
-// 会话级前端缓存：切换会话或主对话进入新一轮执行时不清空上一轮卡片，杜绝白屏闪烁
+// 会话级内存缓存：禁止使用 localStorage（sandbox srcdoc iframe 透明源会抛 SecurityError）
 const sessionCache = new Map();
 
 const state = {
   connected: false,
   hasMessageCap: false,
   hasServerToolsCap: false,
-  // 默认打开即直接锁定绑定到当前对话，避免多窗口后台任务横跳串台
   followLatest: false,
   initialBoundDone: false,
   selectedConversationId: "",
-  // 防串台锚点：优先宿主显式传入的会话 ID，否则为本面板首次绑定/用户手动改绑的会话 ID
   hostConversationId: null,
   panelBoundConversationId: null,
   activeConversationId: null,
@@ -42,13 +74,20 @@ const state = {
   turnStatus: "empty",
   personaPath: "",
   personaFileUri: "",
+  modelOptions: FALLBACK_MODEL_OPTIONS,
+  selectedModel: FALLBACK_MODEL_OPTIONS[0].id,
+  quickPhrases: DEFAULT_QUICK_PHRASES.map((p) => ({ ...p })),
+  prefsHydrated: false,
+  keypadEditorOpen: false,
   candidates: [],
   activeCandidateIndex: -1,
   basedOnStepIndex: null,
+  isDraftExpand: false,
   lastPredictedReadyKey: "",
   pollInFlight: false,
   predictInFlight: false,
   sendInFlight: false,
+  prefsSaveInFlight: false,
   errorText: "",
 };
 
@@ -57,6 +96,9 @@ let pollTimer = null;
 let pendingInitToolResult = null;
 let lastSelectSig = "";
 let selectDirty = false;
+let lastModelSelectSig = "";
+let modelSelectDirty = false;
+let lastKeypadSig = "";
 let lastCandidatesSig = "";
 let lastGuardSig = "";
 
@@ -70,12 +112,22 @@ function showToast(msg, durationMs = 2400) {
   }
 }
 
+function getDraftExpandHint() {
+  const raw = elInput.value.trim();
+  if (!raw) return "";
+  const matchesCandidate = state.candidates.some(
+    (c) => String(c?.text || "").trim() === raw
+  );
+  return matchesCandidate ? "" : raw;
+}
+
 function saveCurrentSessionCache() {
   if (!state.activeConversationId) return;
   sessionCache.set(state.activeConversationId, {
     candidates: state.candidates,
     basedOnStepIndex: state.basedOnStepIndex,
     activeCandidateIndex: state.activeCandidateIndex,
+    isDraftExpand: state.isDraftExpand,
     draftText: elInput.value,
   });
 }
@@ -91,12 +143,14 @@ function restoreSessionCache(conversationId) {
       typeof cached.activeCandidateIndex === "number"
         ? cached.activeCandidateIndex
         : -1;
+    state.isDraftExpand = Boolean(cached.isDraftExpand);
     elInput.value = typeof cached.draftText === "string" ? cached.draftText : "";
     state.errorText = "";
   } else {
     state.candidates = [];
     state.basedOnStepIndex = null;
     state.activeCandidateIndex = -1;
+    state.isDraftExpand = false;
     elInput.value = "";
     state.errorText = "";
   }
@@ -127,11 +181,6 @@ function extractContextConversationId(ctx) {
   return null;
 }
 
-/**
- * 计算防串台直发门禁：
- * 1) 宿主未授予 message 权限 -> 禁用直发，不可改绑
- * 2) 预览了非当前面板绑定的另一会话 -> 禁用直发；若宿主未硬锁 hostConversationId，允许点「设为本窗口」改绑
- */
 function computeSendGuard() {
   if (!state.connected || !state.hasMessageCap) {
     return {
@@ -169,6 +218,7 @@ function computeSendGuard() {
 
 function updateComposerControls() {
   const hasText = elInput.value.trim().length > 0;
+  const draftHint = getDraftExpandHint();
   const guard = computeSendGuard();
   const guardSig = `${guard.reason}|${guard.canRebind ? "1" : "0"}`;
 
@@ -192,11 +242,61 @@ function updateComposerControls() {
   if (elBtnSend.disabled !== sendDisabled) elBtnSend.disabled = sendDisabled;
   if (elBtnCopy.disabled !== !hasText) elBtnCopy.disabled = !hasText;
 
+  const nextRefreshLabel = draftHint ? "按草稿扩写" : "换一批";
+  if (elBtnRefresh.textContent !== nextRefreshLabel) {
+    elBtnRefresh.textContent = nextRefreshLabel;
+  }
+  elBtnRefresh.classList.toggle("expand-mode", Boolean(draftHint));
+
   const refreshDisabled =
     !state.connected || !state.activeConversationId || state.predictInFlight;
   if (elBtnRefresh.disabled !== refreshDisabled) {
     elBtnRefresh.disabled = refreshDisabled;
   }
+
+  const keypadButtons = elKeypadGrid.querySelectorAll(".key-btn");
+  keypadButtons.forEach((btn) => {
+    const disabled = state.sendInFlight || !state.connected;
+    if (btn.disabled !== disabled) btn.disabled = disabled;
+  });
+}
+
+function renderModelSelect() {
+  const nextSig = JSON.stringify({
+    selected: state.selectedModel,
+    opts: state.modelOptions.map((m) => [m.id, m.label]),
+  });
+
+  if (nextSig === lastModelSelectSig) return;
+  if (document.activeElement === elModelSelect) {
+    modelSelectDirty = true;
+    return;
+  }
+
+  lastModelSelectSig = nextSig;
+  modelSelectDirty = false;
+
+  const fragment = document.createDocumentFragment();
+  const options = state.modelOptions.length
+    ? state.modelOptions
+    : FALLBACK_MODEL_OPTIONS;
+
+  for (const opt of options) {
+    const el = document.createElement("option");
+    el.value = opt.id;
+    el.textContent = opt.label.replace(/\s*·\s*.*$/, "");
+    el.title = opt.label;
+    fragment.appendChild(el);
+  }
+  if (!options.some((o) => o.id === state.selectedModel) && state.selectedModel) {
+    const custom = document.createElement("option");
+    custom.value = state.selectedModel;
+    custom.textContent = state.selectedModel;
+    fragment.appendChild(custom);
+  }
+
+  elModelSelect.replaceChildren(fragment);
+  elModelSelect.value = state.selectedModel;
 }
 
 function renderSessionSelect() {
@@ -226,7 +326,6 @@ function renderSessionSelect() {
     return;
   }
 
-  // 用户正在展开下拉框挑选时，暂不重建 option 节点，待 blur 后再补刷，避免菜单闪关
   if (document.activeElement === elSelect) {
     selectDirty = true;
     return;
@@ -267,7 +366,6 @@ function renderSessionSelect() {
     fragment.appendChild(customOpt);
   }
 
-  // 将可选的自动跟随模式放到列表最后，避免默认误选引发多窗口串台
   const autoOpt = document.createElement("option");
   autoOpt.value = "__auto__";
   autoOpt.textContent = "🔄 自动跟随最新活跃主对话（多窗口慎用）";
@@ -285,7 +383,9 @@ function renderStatus() {
 
   if (state.predictInFlight) {
     nextDotClass = "dot loading";
-    nextText = `正在预测下一句 (${state.activeTitle || "当前对话"})…`;
+    nextText = getDraftExpandHint()
+      ? "正在按草稿扩写…"
+      : `正在预测下一句 (${state.activeTitle || "当前对话"})…`;
   } else if (state.errorText) {
     nextDotClass = "dot error";
     nextText = "生成异常，可点右上角重试";
@@ -301,7 +401,7 @@ function renderStatus() {
         ? `基于 step #${state.basedOnStepIndex}`
         : `最新 step #${state.latestStepIndex ?? "-"}`;
     const owningId = state.hostConversationId || state.panelBoundConversationId;
-    let modeTag = "已绑定本对话";
+    let modeTag = state.isDraftExpand ? "草稿扩写" : "已绑定本对话";
     if (state.followLatest) {
       modeTag = "自动跟随";
     } else if (owningId && state.activeConversationId !== owningId) {
@@ -351,7 +451,6 @@ function renderCandidates() {
     list: state.candidates.map((c) => [c.kind, c.label, c.text]),
   });
 
-  // 关键防闪烁：候选内容未变（如稳态轮询或 Tab / 点击切换选中卡片）时，绝不重建 DOM 节点
   if (nextSig === lastCandidatesSig) {
     if (state.candidates.length > 0) {
       syncActiveCardStylesInPlace();
@@ -372,7 +471,7 @@ function renderCandidates() {
     const loadingDiv = document.createElement("div");
     loadingDiv.className = "empty-box";
     loadingDiv.textContent =
-      "正在结合最近 5 轮纯文本对话与个人沟通画像生成 3 条候选句…";
+      "正在结合最近 5 轮对话与你的沟通风格生成候选下一句…";
     elCandidates.replaceChildren(loadingDiv);
     return;
   }
@@ -382,8 +481,8 @@ function renderCandidates() {
     emptyDiv.className = "empty-box";
     emptyDiv.textContent =
       state.turnStatus === "running"
-        ? "当前主对话仍在执行工具或生成回复，等本轮最终回复完成后将自动生成 3 条候选下一句（也可随时点右上角「刷新 / 换一批」基于已有轮次立刻生成）。"
-        : "暂无候选句，点击右上角「刷新 / 换一批」即可立即生成。";
+        ? "当前主对话仍在执行工具或生成回复，完成后自动更新候选句（下方常用语可直接单击发送）。"
+        : "暂无候选句，点击右上角「换一批」即可生成。";
     elCandidates.replaceChildren(emptyDiv);
     return;
   }
@@ -431,6 +530,158 @@ function renderCandidates() {
   elCandidates.replaceChildren(fragment);
 }
 
+function renderKeypad() {
+  const nextSig = JSON.stringify(
+    state.quickPhrases.map((p) => [p.label, p.text])
+  );
+  if (nextSig === lastKeypadSig) return;
+  lastKeypadSig = nextSig;
+
+  const fragment = document.createDocumentFragment();
+  state.quickPhrases.forEach((phrase, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "key-btn";
+    btn.dataset.index = String(idx);
+    btn.textContent = phrase.label;
+    btn.title = `${phrase.text}（单击直接发送）`;
+    btn.disabled = state.sendInFlight || !state.connected;
+    btn.addEventListener("click", () => {
+      void sendQuickPhrase(phrase);
+    });
+    fragment.appendChild(btn);
+  });
+
+  elKeypadGrid.replaceChildren(fragment);
+}
+
+function openKeypadEditor() {
+  state.keypadEditorOpen = true;
+  elBtnEditKeypad.textContent = "收起";
+
+  const fragment = document.createDocumentFragment();
+  const rows = state.quickPhrases.map((p) => ({ ...p }));
+  while (rows.length < 6) {
+    rows.push({ label: "", text: "" });
+  }
+
+  rows.forEach((item, idx) => {
+    const row = document.createElement("div");
+    row.className = "keypad-edit-row";
+
+    const labelInput = document.createElement("input");
+    labelInput.type = "text";
+    labelInput.maxLength = 14;
+    labelInput.placeholder = `键名 ${idx + 1}`;
+    labelInput.value = item.label;
+    labelInput.dataset.role = "label";
+
+    const textInput = document.createElement("input");
+    textInput.type = "text";
+    textInput.maxLength = 240;
+    textInput.placeholder = "点击发送的完整内容";
+    textInput.value = item.text;
+    textInput.dataset.role = "text";
+
+    row.append(labelInput, textInput);
+    fragment.appendChild(row);
+  });
+
+  const actions = document.createElement("div");
+  actions.className = "keypad-editor-actions";
+
+  const btnReset = document.createElement("button");
+  btnReset.type = "button";
+  btnReset.className = "mini-btn spacer";
+  btnReset.id = "btn-keypad-reset";
+  btnReset.textContent = "恢复默认";
+  btnReset.addEventListener("click", () => {
+    const inputs = elKeypadEditor.querySelectorAll(".keypad-edit-row");
+    inputs.forEach((row, i) => {
+      const def = DEFAULT_QUICK_PHRASES[i] || { label: "", text: "" };
+      row.querySelector('[data-role="label"]').value = def.label;
+      row.querySelector('[data-role="text"]').value = def.text;
+    });
+  });
+
+  const btnCancel = document.createElement("button");
+  btnCancel.type = "button";
+  btnCancel.className = "mini-btn";
+  btnCancel.textContent = "取消";
+  btnCancel.addEventListener("click", () => closeKeypadEditor());
+
+  const btnSave = document.createElement("button");
+  btnSave.type = "button";
+  btnSave.className = "mini-btn primary";
+  btnSave.id = "btn-keypad-save";
+  btnSave.textContent = "保存";
+  btnSave.addEventListener("click", () => {
+    void saveKeypadEditor();
+  });
+
+  actions.append(btnReset, btnCancel, btnSave);
+  fragment.appendChild(actions);
+
+  elKeypadEditor.replaceChildren(fragment);
+  elKeypadEditor.classList.add("open");
+}
+
+function closeKeypadEditor() {
+  state.keypadEditorOpen = false;
+  elBtnEditKeypad.textContent = "自定义";
+  elKeypadEditor.classList.remove("open");
+}
+
+async function savePrefsToServer(partial) {
+  if (!state.connected || !state.hasServerToolsCap) return null;
+  state.prefsSaveInFlight = true;
+  try {
+    const res = await app.callServerTool({
+      name: "app_save_prefs",
+      arguments: partial,
+    });
+    if (!res?.isError && res?.structuredContent?.prefs) {
+      const prefs = res.structuredContent.prefs;
+      if (prefs.model) state.selectedModel = prefs.model;
+      if (Array.isArray(prefs.quickPhrases)) {
+        state.quickPhrases = prefs.quickPhrases;
+      }
+      state.prefsHydrated = true;
+      return prefs;
+    }
+    showToast(res?.content?.[0]?.text || "保存偏好失败");
+    return null;
+  } catch (err) {
+    showToast(`保存偏好失败：${err?.message || String(err)}`);
+    return null;
+  } finally {
+    state.prefsSaveInFlight = false;
+  }
+}
+
+async function saveKeypadEditor() {
+  const rows = elKeypadEditor.querySelectorAll(".keypad-edit-row");
+  const nextPhrases = [];
+  rows.forEach((row) => {
+    const label = row.querySelector('[data-role="label"]').value.trim();
+    const text = row.querySelector('[data-role="text"]').value.trim();
+    if (label && text) {
+      nextPhrases.push({ label, text });
+    }
+  });
+  if (nextPhrases.length === 0) {
+    showToast("至少保留一条常用语");
+    return;
+  }
+  const saved = await savePrefsToServer({ quickPhrases: nextPhrases });
+  if (saved) {
+    lastKeypadSig = "";
+    renderKeypad();
+    closeKeypadEditor();
+    showToast("常用语已保存");
+  }
+}
+
 function selectCandidate(index, focusInput = true) {
   if (!state.candidates.length) return;
   const count = state.candidates.length;
@@ -448,14 +699,14 @@ function selectCandidate(index, focusInput = true) {
   }
 }
 
-async function copyInputText() {
-  const text = elInput.value.trim();
-  if (!text) return;
+async function copyText(text, okMsg = "已复制到剪贴板") {
+  const clean = String(text || "").trim();
+  if (!clean) return false;
 
   let copied = false;
   if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
     try {
-      await navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(clean);
       copied = true;
     } catch {
       copied = false;
@@ -464,7 +715,7 @@ async function copyInputText() {
 
   if (!copied) {
     const temp = document.createElement("textarea");
-    temp.value = text;
+    temp.value = clean;
     temp.setAttribute("readonly", "readonly");
     temp.style.position = "fixed";
     temp.style.opacity = "0";
@@ -480,11 +731,12 @@ async function copyInputText() {
     }
   }
 
-  showToast(copied ? "已复制到剪贴板" : "复制受限，请手动 Ctrl+C");
+  showToast(copied ? okMsg : "复制受限，请手动 Ctrl+C");
+  return copied;
 }
 
 const app = new App(
-  { name: "NextPromptPredictor", version: "0.1.0" },
+  { name: "NextPromptPredictor", version: "0.3.0" },
   {},
   { autoResize: false }
 );
@@ -492,6 +744,7 @@ const app = new App(
 async function triggerPrediction({
   conversationId,
   forceRefresh = false,
+  draftHint = "",
   readyKey = "",
 }) {
   if (!state.connected || !state.hasServerToolsCap || !conversationId) return;
@@ -507,12 +760,18 @@ async function triggerPrediction({
   updateComposerControls();
 
   try {
+    const args = {
+      conversationId,
+      forceRefresh,
+      model: state.selectedModel,
+    };
+    if (draftHint) {
+      args.draftHint = draftHint;
+    }
+
     const result = await app.callServerTool({
       name: "app_predict_next",
-      arguments: {
-        conversationId,
-        forceRefresh,
-      },
+      arguments: args,
     });
 
     if (result?.isError) {
@@ -530,24 +789,27 @@ async function triggerPrediction({
         );
         state.candidates = sc.candidates;
         state.basedOnStepIndex = sc.basedOnStepIndex;
+        state.isDraftExpand = Boolean(sc.isDraftExpand);
         state.errorText = "";
 
-        if (hadEmptyInput || wasMatchingOldCandidate || forceRefresh) {
+        if (hadEmptyInput || wasMatchingOldCandidate || (forceRefresh && !draftHint)) {
           selectCandidate(0, false);
         } else {
           state.activeCandidateIndex = 0;
           saveCurrentSessionCache();
           renderCandidates();
         }
-        if (forceRefresh) {
+        if (draftHint) {
+          showToast("已按草稿扩写 4 条");
+        } else if (forceRefresh) {
           showToast("已换一批候选句");
         }
       } else {
-        // 后台返回的其他会话结果仍写入缓存，下次切回秒显示
         sessionCache.set(sc.conversationId, {
           candidates: sc.candidates,
           basedOnStepIndex: sc.basedOnStepIndex,
           activeCandidateIndex: 0,
+          isDraftExpand: Boolean(sc.isDraftExpand),
           draftText: sc.candidates[0]?.text || "",
         });
       }
@@ -569,20 +831,34 @@ function applyServerState(sc, isInit = false) {
     state.hostConversationId = sc.hostConversationId;
   }
 
+  if (Array.isArray(sc.modelOptions) && sc.modelOptions.length > 0) {
+    state.modelOptions = sc.modelOptions;
+  }
+
+  if (sc.prefs && !state.prefsSaveInFlight) {
+    if (sc.prefs.model && (!state.prefsHydrated || !modelSelectDirty)) {
+      state.selectedModel = sc.prefs.model;
+    }
+    if (Array.isArray(sc.prefs.quickPhrases) && !state.keypadEditorOpen) {
+      state.quickPhrases = sc.prefs.quickPhrases;
+    }
+    state.prefsHydrated = true;
+  } else if (sc.model && !state.prefsHydrated) {
+    state.selectedModel = sc.model;
+  }
+
   if (Array.isArray(sc.conversations)) {
     state.conversations = sc.conversations;
   }
 
   const prevConvId = state.activeConversationId;
 
-  // 当 AI 显式通过 open_panel({ conversationId }) 调用时，直接绑定到该指定对话并锁定
   if (isInit && sc.requestedConversationId) {
     state.initialBoundDone = true;
     state.followLatest = false;
     state.selectedConversationId = sc.requestedConversationId;
     state.panelBoundConversationId = sc.requestedConversationId;
   } else if (!state.initialBoundDone) {
-    // 首次打开面板（如从右侧边栏 "+" 菜单启动）：立刻锁定到当前命中对话，禁止后续自动乱跳
     const targetId =
       sc.hostConversationId ||
       sc.requestedConversationId ||
@@ -643,19 +919,21 @@ function applyServerState(sc, isInit = false) {
   }
 
   renderSessionSelect();
+  renderModelSelect();
+  renderKeypad();
   renderStatus();
   renderCandidates();
   updateComposerControls();
 
-  // 核心触发条件：仅当目标绑定对话刚完成一轮最终 PLANNER_RESPONSE 且当前无对应预测缓存时，才自动调用一次预测
   if (
     state.activeConversationId &&
     typeof state.latestReadyPlannerStepIndex === "number"
   ) {
-    const readyKey = `${state.activeConversationId}:${state.latestReadyPlannerStepIndex}`;
+    const readyKey = `${state.activeConversationId}:${state.latestReadyPlannerStepIndex}:${state.selectedModel}`;
     const cacheUpToDate =
       state.candidates.length > 0 &&
-      state.basedOnStepIndex === state.latestReadyPlannerStepIndex;
+      state.basedOnStepIndex === state.latestReadyPlannerStepIndex &&
+      !state.isDraftExpand;
     if (
       !cacheUpToDate &&
       readyKey !== state.lastPredictedReadyKey &&
@@ -733,6 +1011,41 @@ async function sendCurrentInput() {
   }
 }
 
+async function sendQuickPhrase(phrase) {
+  const text = String(phrase?.text || "").trim();
+  const label = String(phrase?.label || text).trim();
+  if (!text || state.sendInFlight) return;
+
+  const guard = computeSendGuard();
+  if (!guard.canDirectSend) {
+    // 防串台安全回退：绝不误发到另一对话，而是填入输入框并复制
+    elInput.value = text;
+    saveCurrentSessionCache();
+    updateComposerControls();
+    await copyText(text, "当前防误发保护中，已填入并复制");
+    return;
+  }
+
+  state.sendInFlight = true;
+  updateComposerControls();
+  try {
+    const res = await app.sendMessage({
+      role: "user",
+      content: [{ type: "text", text }],
+    });
+    if (res?.isError) {
+      await copyText(text, "宿主拒绝发送，已复制常用语");
+    } else {
+      showToast(`已直发：「${label}」`);
+    }
+  } catch {
+    await copyText(text, "发送失败，已复制常用语");
+  } finally {
+    state.sendInFlight = false;
+    updateComposerControls();
+  }
+}
+
 // 事件绑定（必须在 app.connect() 之前注册宿主通知处理器）
 app.addEventListener("toolresult", (result) => {
   if (!result?.structuredContent) return;
@@ -761,9 +1074,7 @@ document.addEventListener("visibilitychange", () => {
 });
 
 elSelect.addEventListener("blur", () => {
-  if (selectDirty) {
-    renderSessionSelect();
-  }
+  if (selectDirty) renderSessionSelect();
 });
 
 elSelect.addEventListener("change", () => {
@@ -782,6 +1093,26 @@ elSelect.addEventListener("change", () => {
   void pollOnce();
 });
 
+elModelSelect.addEventListener("blur", () => {
+  if (modelSelectDirty) renderModelSelect();
+});
+
+elModelSelect.addEventListener("change", async () => {
+  const nextModel = elModelSelect.value;
+  if (!nextModel || nextModel === state.selectedModel) return;
+  state.selectedModel = nextModel;
+  state.lastPredictedReadyKey = "";
+  await savePrefsToServer({ model: nextModel });
+  renderModelSelect();
+  if (state.activeConversationId) {
+    void triggerPrediction({
+      conversationId: state.activeConversationId,
+      forceRefresh: true,
+      draftHint: getDraftExpandHint(),
+    });
+  }
+});
+
 elBtnRebindWindow.addEventListener("click", () => {
   if (!state.activeConversationId || state.hostConversationId) return;
   state.panelBoundConversationId = state.activeConversationId;
@@ -797,10 +1128,20 @@ elBtnRebindWindow.addEventListener("click", () => {
 
 elBtnRefresh.addEventListener("click", () => {
   if (!state.activeConversationId) return;
+  const draftHint = getDraftExpandHint();
   void triggerPrediction({
     conversationId: state.activeConversationId,
-    forceRefresh: true,
+    forceRefresh: !draftHint,
+    draftHint,
   });
+});
+
+elBtnEditKeypad.addEventListener("click", () => {
+  if (state.keypadEditorOpen) {
+    closeKeypadEditor();
+  } else {
+    openKeypadEditor();
+  }
 });
 
 const passthroughSchema = {
@@ -847,16 +1188,21 @@ elInput.addEventListener("input", () => {
 });
 
 elBtnCopy.addEventListener("click", () => {
-  void copyInputText();
+  void copyText(elInput.value);
 });
 
 elBtnSend.addEventListener("click", () => {
   void sendCurrentInput();
 });
 
-// 全局键盘交互：Tab / Shift+Tab 循环切换 3 条候选句；Ctrl+Enter / Cmd+Enter 直发
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey) {
+  if (
+    e.key === "Tab" &&
+    !e.ctrlKey &&
+    !e.altKey &&
+    !e.metaKey &&
+    !state.keypadEditorOpen
+  ) {
     if (state.candidates.length > 0) {
       e.preventDefault();
       const delta = e.shiftKey ? -1 : 1;
@@ -867,7 +1213,7 @@ document.addEventListener("keydown", (e) => {
     return;
   }
 
-  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !state.keypadEditorOpen) {
     e.preventDefault();
     void sendCurrentInput();
   }
@@ -875,6 +1221,10 @@ document.addEventListener("keydown", (e) => {
 
 async function bootstrap() {
   try {
+    // 立即先渲染默认常用语键位，确保首帧即可见
+    renderModelSelect();
+    renderKeypad();
+
     await app.connect();
     state.connected = true;
 
@@ -891,7 +1241,6 @@ async function bootstrap() {
 
     updateComposerControls();
 
-    // 若握手期间宿主已回推 toolresult，立即消费；否则主动拉一次初始状态
     if (pendingInitToolResult) {
       const queued = pendingInitToolResult;
       pendingInitToolResult = null;
@@ -900,7 +1249,6 @@ async function bootstrap() {
       await pollOnce();
     }
 
-    // 仅在面板打开且可见期间轻量轮询 step_index；面板关闭 iframe 销毁后自动停止，零后台消耗
     pollTimer = setInterval(() => {
       void pollOnce();
     }, POLL_INTERVAL_MS);
