@@ -1,0 +1,625 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { pathToFileURL } from "node:url";
+import {
+  DEFAULT_TEMPLATE_PERSONA_PATH,
+  GEMINI_MODEL,
+  PROJECT_ROOT,
+  getTranscriptPath,
+  inspectTranscriptSummary,
+  listTopLevelConversations,
+} from "../src/core.mjs";
+import {
+  FIXTURE_IDS,
+  createFixtureBrainDir,
+  resolveBrowserExecutable,
+} from "./helpers.mjs";
+
+const STRICT_CSP_META =
+  `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:;">`;
+
+function wait(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function httpGetJson(url) {
+  return new Promise((resolve, reject) => {
+    http
+      .get(url, { agent: false }, (res) => {
+        const chunks = [];
+        res.on("data", (d) => chunks.push(d));
+        res.on("end", () => {
+          try {
+            resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+          } catch (e) {
+            reject(e);
+          }
+        });
+      })
+      .on("error", reject);
+  });
+}
+
+async function buildFixturePollState(
+  brainDir,
+  { selectedConversationId = "", followLatest = true } = {}
+) {
+  const listing = await listTopLevelConversations({
+    brainDir,
+    lsAddress: "",
+    csrfToken: "",
+    limit: 25,
+  });
+  const conversations = listing.conversations;
+
+  let activeConv = null;
+  if (!followLatest && selectedConversationId) {
+    activeConv =
+      conversations.find((c) => c.id === selectedConversationId) || null;
+    if (!activeConv) {
+      const tPath = getTranscriptPath(selectedConversationId, brainDir);
+      const summary = tPath ? inspectTranscriptSummary(tPath) : null;
+      if (summary) {
+        activeConv = {
+          id: selectedConversationId,
+          title: summary.fallbackTitle,
+          runState: summary.turnStatus === "ready" ? "RUN_STATE_IDLE" : "RUN_STATE_RUNNING",
+          latestStepIndex: summary.latestStepIndex,
+          latestReadyPlannerStepIndex: summary.latestReadyPlannerStepIndex,
+          lastCompletedPlannerStepIndex: summary.lastCompletedPlannerStepIndex,
+          turnStatus: summary.turnStatus,
+          updatedAtMs: summary.lastDialogueAtMs || summary.lastActivityAtMs || summary.mtimeMs,
+          source: "manual_selected",
+        };
+      }
+    }
+  }
+  if (!activeConv && conversations.length > 0) {
+    activeConv = conversations[0];
+  }
+
+  return {
+    conversations,
+    discoverySource: listing.discoverySource,
+    lsStatus: listing.lsStatus,
+    hostConversationId: null,
+    activeConversationId: activeConv?.id || null,
+    activeTitle: activeConv?.title || "暂无活跃主对话",
+    latestStepIndex: activeConv?.latestStepIndex ?? null,
+    latestReadyPlannerStepIndex: activeConv?.latestReadyPlannerStepIndex ?? null,
+    lastCompletedPlannerStepIndex: activeConv?.lastCompletedPlannerStepIndex ?? null,
+    turnStatus: activeConv?.turnStatus || "empty",
+    hasApiKey: true,
+    model: GEMINI_MODEL,
+    personaPath: DEFAULT_TEMPLATE_PERSONA_PATH,
+    personaFileUri: pathToFileURL(DEFAULT_TEMPLATE_PERSONA_PATH).href,
+    checkedAt: new Date().toISOString(),
+  };
+}
+
+function createHostPageHtml(appHtmlWithCsp, initialToolResult) {
+  const safeAppHtmlLiteral = JSON.stringify(appHtmlWithCsp).replace(
+    /<\/script/gi,
+    () => "<\\/script"
+  );
+  const safeInitResultLiteral = JSON.stringify(initialToolResult).replace(
+    /<\/script/gi,
+    () => "<\\/script"
+  );
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>MCP Host E2E Harness</title>
+</head>
+<body>
+  <iframe id="mcp-frame" sandbox="allow-scripts" style="width:380px;height:680px;border:0;"></iframe>
+  <script>
+    const APP_HTML = ${safeAppHtmlLiteral};
+    const INIT_TOOL_RESULT = ${safeInitResultLiteral};
+    const frame = document.getElementById("mcp-frame");
+    window.__e2e = {
+      initialized: false,
+      toolCalls: [],
+      sentMessages: [],
+      errors: [],
+    };
+
+    window.addEventListener("message", async (event) => {
+      if (event.source !== frame.contentWindow) return;
+      const msg = event.data;
+      if (!msg || msg.jsonrpc !== "2.0") return;
+
+      const reply = (payload) => {
+        frame.contentWindow.postMessage(payload, "*");
+      };
+
+      if (msg.method === "ui/initialize") {
+        reply({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: "2026-01-26",
+            hostInfo: { name: "e2e-antigravity-host", version: "1.0.0" },
+            hostCapabilities: {
+              message: { text: {} },
+              serverTools: {},
+            },
+            hostContext: {
+              theme: "dark",
+              platform: "web",
+              displayMode: "inline",
+            },
+          },
+        });
+        return;
+      }
+
+      if (msg.method === "ui/notifications/initialized") {
+        window.__e2e.initialized = true;
+        reply({
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params: {
+            content: [{ type: "text", text: "init" }],
+            structuredContent: INIT_TOOL_RESULT,
+          },
+        });
+        return;
+      }
+
+      if (msg.method === "tools/call") {
+        const name = msg.params?.name;
+        const args = msg.params?.arguments || {};
+        window.__e2e.toolCalls.push({ name, args });
+        try {
+          const res = await fetch("/mcp-tool", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name, args }),
+          });
+          const data = await res.json();
+          reply({ jsonrpc: "2.0", id: msg.id, result: data });
+        } catch (err) {
+          window.__e2e.errors.push(String(err));
+          reply({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              isError: true,
+              content: [{ type: "text", text: String(err) }],
+            },
+          });
+        }
+        return;
+      }
+
+      if (msg.method === "ui/message") {
+        window.__e2e.sentMessages.push(msg.params);
+        reply({ jsonrpc: "2.0", id: msg.id, result: { isError: false } });
+      }
+    });
+
+    frame.srcdoc = APP_HTML;
+  </script>
+</body>
+</html>`;
+}
+
+function createCdpClient(wsUrl) {
+  const ws = new WebSocket(wsUrl);
+  let nextId = 1;
+  const pending = new Map();
+  const listeners = new Map();
+
+  const ready = new Promise((resolve, reject) => {
+    ws.addEventListener("open", () => resolve(), { once: true });
+    ws.addEventListener("error", (err) => reject(err), { once: true });
+  });
+
+  ws.addEventListener("message", (event) => {
+    const data = JSON.parse(String(event.data));
+    if (typeof data.id === "number" && pending.has(data.id)) {
+      const { resolve, reject } = pending.get(data.id);
+      pending.delete(data.id);
+      if (data.error) {
+        reject(new Error(data.error.message || JSON.stringify(data.error)));
+      } else {
+        resolve(data.result);
+      }
+      return;
+    }
+    if (data.method && listeners.has(data.method)) {
+      for (const fn of listeners.get(data.method)) {
+        fn(data.params);
+      }
+    }
+  });
+
+  return {
+    ready,
+    on(method, fn) {
+      if (!listeners.has(method)) listeners.set(method, []);
+      listeners.get(method).push(fn);
+    },
+    send(method, params = {}) {
+      const id = nextId++;
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        ws.send(JSON.stringify({ id, method, params }));
+      });
+    },
+    close() {
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+    },
+  };
+}
+
+test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默认锁定、轮询/Tab 零重建、Ctrl+Enter 直发与防串台改绑", async (t) => {
+  const browserPath = resolveBrowserExecutable();
+  if (!browserPath) {
+    t.skip("未检测到 Chrome/Edge/Chromium，跳过浏览器 E2E");
+    return;
+  }
+
+  const distHtmlPath = path.join(PROJECT_ROOT, "dist", "app.html");
+  assert.ok(fs.existsSync(distHtmlPath), "请先运行 npm run build 生成 dist/app.html");
+
+  const rawAppHtml = fs.readFileSync(distHtmlPath, "utf8");
+  const appHtmlWithCsp = rawAppHtml.replace(
+    /<head>/i,
+    () => `<head>\n  ${STRICT_CSP_META}`
+  );
+
+  const brainDir = createFixtureBrainDir();
+  const initState = await buildFixturePollState(brainDir);
+  assert.equal(initState.activeConversationId, FIXTURE_IDS.mainReady);
+
+  const hostPageHtml = createHostPageHtml(appHtmlWithCsp, {
+    kind: "init_state",
+    requestedConversationId: null,
+    ...initState,
+  });
+
+  const server = http.createServer((req, res) => {
+    if (req.method === "GET" && req.url === "/") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(hostPageHtml);
+      return;
+    }
+
+    if (req.method === "POST" && req.url === "/mcp-tool") {
+      const chunks = [];
+      req.on("data", (d) => chunks.push(d));
+      req.on("end", async () => {
+        try {
+          const { name, args } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          let result;
+          if (name === "app_poll_state") {
+            const state = await buildFixturePollState(brainDir, {
+              selectedConversationId: args?.selectedConversationId || "",
+              followLatest: args?.followLatest !== false,
+            });
+            result = {
+              content: [{ type: "text", text: "ok" }],
+              structuredContent: { kind: "poll_state", ...state },
+            };
+          } else if (name === "app_predict_next") {
+            const convId = args?.conversationId;
+            result = {
+              content: [{ type: "text", text: "predicted" }],
+              structuredContent: {
+                kind: "prediction_result",
+                conversationId: convId,
+                model: GEMINI_MODEL,
+                basedOnStepIndex: 34,
+                latestStepIndex: 34,
+                turnCountUsed: 5,
+                generatedAt: new Date().toISOString(),
+                fromCache: false,
+                candidates: [
+                  {
+                    kind: "confirm_advance",
+                    label: "确认 / 推进下一步",
+                    text: "按这个最小方案直接改，跑完贴输出。",
+                  },
+                  {
+                    kind: "challenge_evidence",
+                    label: "挑刺 / 追问证据或边界",
+                    text: "这处边界你实测过了吗？把报错或日志贴出来。",
+                  },
+                  {
+                    kind: "correct_scope",
+                    label: "纠偏 / 收束范围",
+                    text: "先别动无关文件，只改这一个模块。",
+                  },
+                ],
+              },
+            };
+          } else {
+            throw new Error(`未知测试工具: ${name}`);
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(result));
+        } catch (err) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              isError: true,
+              content: [{ type: "text", text: String(err?.message || err) }],
+            })
+          );
+        }
+      });
+      return;
+    }
+
+    res.writeHead(404);
+    res.end("not found");
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const tmpUserDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "npp-chrome-"));
+  const chromeArgs = [
+    "--headless=new",
+    "--remote-debugging-port=0",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-gpu",
+    "--disable-extensions",
+    "--site-per-process",
+    ...(process.platform === "linux"
+      ? ["--no-sandbox", "--disable-dev-shm-usage"]
+      : []),
+    `--user-data-dir=${tmpUserDataDir}`,
+    "about:blank",
+  ];
+  const chrome = spawn(browserPath, chromeArgs, {
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  });
+
+  let stderrBuf = "";
+  const debugPortPromise = new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`浏览器未在超时内开启调试端口: ${stderrBuf}`)),
+      12_000
+    );
+    chrome.stderr.on("data", (chunk) => {
+      stderrBuf += chunk.toString("utf8");
+      const m = stderrBuf.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
+      if (m) {
+        clearTimeout(timer);
+        resolve(Number(m[1]));
+      }
+    });
+    chrome.once("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`浏览器提前退出 code=${code}: ${stderrBuf}`));
+    });
+  });
+
+  let cdp = null;
+  let iframeCdp = null;
+  try {
+    const debugPort = await debugPortPromise;
+    const targets = await httpGetJson(`http://127.0.0.1:${debugPort}/json/list`);
+    const pageTarget = targets.find((t) => t.type === "page") || targets[0];
+    assert.ok(pageTarget?.webSocketDebuggerUrl);
+
+    cdp = createCdpClient(pageTarget.webSocketDebuggerUrl);
+    await cdp.ready;
+
+    const exceptions = [];
+    cdp.on("Runtime.exceptionThrown", (params) => {
+      exceptions.push(
+        params?.exceptionDetails?.exception?.description ||
+          params?.exceptionDetails?.text ||
+          JSON.stringify(params)
+      );
+    });
+
+    await cdp.send("Runtime.enable");
+    await cdp.send("Page.enable");
+    await cdp.send("Page.navigate", { url: baseUrl });
+
+    const evalHost = async (expression) => {
+      const r = await cdp.send("Runtime.evaluate", {
+        expression,
+        returnByValue: true,
+        awaitPromise: true,
+      });
+      if (r.exceptionDetails) {
+        throw new Error(
+          r.exceptionDetails.exception?.description || r.exceptionDetails.text
+        );
+      }
+      return r.result?.value;
+    };
+
+    let handshakeOk = false;
+    for (let i = 0; i < 80; i++) {
+      try {
+        if (await evalHost("Boolean(window.__e2e && window.__e2e.initialized)")) {
+          handshakeOk = true;
+          break;
+        }
+      } catch {
+        // ignore navigation race
+      }
+      await wait(100);
+    }
+    assert.equal(handshakeOk, true, `握手失败: ${exceptions.join(" | ")}`);
+
+    let iframeTarget = null;
+    for (let i = 0; i < 50; i++) {
+      const list = await httpGetJson(`http://127.0.0.1:${debugPort}/json/list`);
+      iframeTarget = list.find(
+        (t) => t.type === "iframe" && String(t.url || "").includes("srcdoc")
+      );
+      if (iframeTarget?.webSocketDebuggerUrl) break;
+      await wait(100);
+    }
+    assert.ok(iframeTarget?.webSocketDebuggerUrl);
+
+    iframeCdp = createCdpClient(iframeTarget.webSocketDebuggerUrl);
+    await iframeCdp.ready;
+    iframeCdp.on("Runtime.exceptionThrown", (params) => {
+      exceptions.push(
+        params?.exceptionDetails?.exception?.description ||
+          params?.exceptionDetails?.text ||
+          JSON.stringify(params)
+      );
+    });
+    await iframeCdp.send("Runtime.enable");
+
+    const evalIframe = async (expression) => {
+      const r = await iframeCdp.send("Runtime.evaluate", {
+        expression,
+        returnByValue: true,
+        awaitPromise: true,
+      });
+      if (r.exceptionDetails) {
+        throw new Error(
+          r.exceptionDetails.exception?.description || r.exceptionDetails.text
+        );
+      }
+      return r.result?.value;
+    };
+
+    let readySnapshot = null;
+    for (let i = 0; i < 60; i++) {
+      readySnapshot = await evalIframe(`(() => {
+        const cards = [...document.querySelectorAll(".card")];
+        return {
+          statusText: document.getElementById("status-text")?.textContent || "",
+          selectVal: document.getElementById("session-select")?.value || "",
+          optionCount: document.getElementById("session-select")?.options?.length || 0,
+          cardCount: cards.length,
+          activeIdx: cards.findIndex((c) => c.classList.contains("active")),
+          cardTexts: cards.map((c) => c.querySelector(".card-text")?.textContent || ""),
+          inputVal: document.getElementById("composer-input")?.value || "",
+        };
+      })()`);
+      if (readySnapshot.cardCount === 3 && readySnapshot.statusText.startsWith("基于 step #")) {
+        break;
+      }
+      await wait(150);
+    }
+
+    assert.equal(readySnapshot.selectVal, FIXTURE_IDS.mainReady);
+    assert.ok(readySnapshot.statusText.includes("已绑定"));
+    assert.equal(readySnapshot.optionCount, 3); // 2 顶层会话 + 末尾可选自动跟随
+    assert.equal(readySnapshot.cardCount, 3);
+    assert.equal(readySnapshot.activeIdx, 0);
+    assert.equal(readySnapshot.inputVal, readySnapshot.cardTexts[0]);
+
+    // 物理防闪烁验证：跨越自动轮询 + 3 次 Tab 切换 DOM 节点不被重建
+    await evalIframe(`document.querySelectorAll(".card")[0].__stableToken = "keep_alive";`);
+    const beforePolls = await evalHost(
+      "window.__e2e.toolCalls.filter(c => c.name === 'app_poll_state').length"
+    );
+    await wait(2900);
+    const afterPolls = await evalHost(
+      "window.__e2e.toolCalls.filter(c => c.name === 'app_poll_state').length"
+    );
+    assert.ok(afterPolls > beforePolls);
+
+    for (const expectedIdx of [1, 2, 0]) {
+      const snap = await evalIframe(`(() => {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+        const cards = [...document.querySelectorAll(".card")];
+        return {
+          activeIdx: cards.findIndex((c) => c.classList.contains("active")),
+          inputVal: document.getElementById("composer-input").value,
+          stableToken: cards[0]?.__stableToken || "",
+        };
+      })()`);
+      assert.equal(snap.activeIdx, expectedIdx);
+      assert.equal(snap.inputVal, readySnapshot.cardTexts[expectedIdx]);
+      assert.equal(snap.stableToken, "keep_alive");
+    }
+
+    // Ctrl+Enter 直发
+    await evalIframe(`
+      document.getElementById("composer-input").dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true })
+      );
+    `);
+    let sentMsgs = [];
+    for (let i = 0; i < 30; i++) {
+      sentMsgs = await evalHost("window.__e2e.sentMessages");
+      if (sentMsgs.length > 0) break;
+      await wait(100);
+    }
+    assert.equal(sentMsgs.length, 1);
+    assert.equal(sentMsgs[0]?.content?.[0]?.text, readySnapshot.cardTexts[0]);
+
+    // 切换预览到另一会话 -> 禁用直发 + 显示改绑按钮 -> 点击改绑恢复直发
+    await evalIframe(`(() => {
+      const sel = document.getElementById("session-select");
+      sel.value = ${JSON.stringify(FIXTURE_IDS.mainAltRunning)};
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+
+    let guardSnap = null;
+    for (let i = 0; i < 30; i++) {
+      guardSnap = await evalIframe(`({
+        sendDisabled: document.getElementById("btn-send").disabled,
+        bannerVisible: document.getElementById("guard-banner").classList.contains("visible"),
+        rebindVisible: document.getElementById("btn-rebind-window").classList.contains("visible"),
+      })`);
+      if (guardSnap.bannerVisible && guardSnap.sendDisabled) break;
+      await wait(100);
+    }
+    assert.equal(guardSnap.sendDisabled, true);
+    assert.equal(guardSnap.bannerVisible, true);
+    assert.equal(guardSnap.rebindVisible, true);
+
+    const afterRebind = await evalIframe(`(() => {
+      document.getElementById("btn-rebind-window").click();
+      const input = document.getElementById("composer-input");
+      input.value = "改绑后发送测试";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      return {
+        bannerVisible: document.getElementById("guard-banner").classList.contains("visible"),
+        sendDisabled: document.getElementById("btn-send").disabled,
+      };
+    })()`);
+    assert.equal(afterRebind.bannerVisible, false);
+    assert.equal(afterRebind.sendDisabled, false);
+
+    assert.equal(exceptions.length, 0, exceptions.join("\n"));
+    console.log(
+      `[browser-e2e] 通过（离线夹具）: ${path.basename(browserPath)} | 0 异常 | 默认锁定 | 轮询与Tab零DOM重建 | 直发与防串台改绑正常`
+    );
+  } finally {
+    iframeCdp?.close();
+    cdp?.close();
+    try {
+      chrome.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(brainDir, { recursive: true, force: true });
+    await wait(200);
+    try {
+      fs.rmSync(tmpUserDataDir, { recursive: true, force: true });
+    } catch {
+      // ignore delayed browser lock release
+    }
+  }
+});

@@ -1,0 +1,12 @@
+{
+  "name": "next-prompt-predictor",
+  "displayName": "下一句预测侧边栏",
+  "version": "0.2.0",
+  "description": "Antigravity 右侧边栏下一句预测面板（MCP App）：默认打开即直接绑定当前顶层主对话（支持下拉框切换与一键改绑本窗口），按个人沟通画像用 Gemini 3.1 Flash-Lite 预测 3 条真人语气的候选下一句，支持 Tab 切换、编辑、防串台直发与一键复制。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开下一句预测侧边栏",
+    "看看当前主对话预测了哪三条下一句",
+    "刷新下一句预测侧边栏的候选回复"
+  ]
+}

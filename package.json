@@ -1,0 +1,44 @@
+{
+  "name": "antigravity-next-prompt-predictor",
+  "version": "0.2.0",
+  "license": "MIT",
+  "private": false,
+  "type": "module",
+  "description": "Antigravity aux_pane MCP App plugin that predicts 3 persona-guided next user prompts with Tab cycling, safe send guardrails, and zero background polling.",
+  "homepage": "https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor.git"
+  },
+  "bugs": {
+    "url": "https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/issues"
+  },
+  "keywords": [
+    "antigravity",
+    "mcp",
+    "mcp-apps",
+    "gemini",
+    "prompt-prediction",
+    "ai-coding"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build:ui": "node scripts/build-ui.mjs",
+    "build:server": "node scripts/build-server.mjs",
+    "build": "node scripts/build-ui.mjs && node scripts/build-server.mjs",
+    "install:plugin": "node scripts/install-plugin.mjs",
+    "uninstall:plugin": "node scripts/install-plugin.mjs --uninstall",
+    "test": "node --test --test-concurrency=1 tests/smoke.test.mjs tests/browser-e2e.test.mjs",
+    "test:live": "node --test tests/live-gemini.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.2.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.3.6"
+  }
+}

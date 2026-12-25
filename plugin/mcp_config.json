@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "app": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/bin/server.cjs",
+        "--app-html=${PLUGIN_ROOT}/dist/app.html",
+        "--persona=${PLUGIN_DATA}/persona_prompt.md",
+        "--default-persona=${PLUGIN_ROOT}/config/persona_prompt.md"
+      ]
+    }
+  }
+}

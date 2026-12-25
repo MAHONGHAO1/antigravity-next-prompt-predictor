@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>下一句预测</title>
+  <style>
+    :root {
+      --bg-primary: var(--color-background-primary, #111418);
+      --bg-secondary: var(--color-background-secondary, #1a1f26);
+      --bg-tertiary: var(--color-background-tertiary, #242b35);
+      --text-primary: var(--color-text-primary, #e6edf3);
+      --text-secondary: var(--color-text-secondary, #9da7b3);
+      --text-tertiary: var(--color-text-tertiary, #6e7781);
+      --border-primary: var(--color-border-primary, rgba(148, 163, 184, 0.22));
+      --accent: var(--color-ring-info, #38bdf8);
+      --accent-soft: rgba(56, 189, 248, 0.14);
+      --success: var(--color-text-success, #3fb950);
+      --warning: var(--color-text-warning, #d29922);
+      --danger: var(--color-text-danger, #f85149);
+      --font-ui: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
+    }
+
+    html[data-theme="light"] {
+      --bg-primary: var(--color-background-primary, #ffffff);
+      --bg-secondary: var(--color-background-secondary, #f6f8fa);
+      --bg-tertiary: var(--color-background-tertiary, #eaeef2);
+      --text-primary: var(--color-text-primary, #1f2328);
+      --text-secondary: var(--color-text-secondary, #57606a);
+      --text-tertiary: var(--color-text-tertiary, #6e7781);
+      --border-primary: var(--color-border-primary, rgba(31, 35, 40, 0.15));
+      --accent: var(--color-ring-info, #0284c7);
+      --accent-soft: rgba(2, 132, 199, 0.1);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      font-family: var(--font-ui);
+      font-size: 13px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .shell {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      padding: 10px 12px 12px;
+      gap: 10px;
+      overflow: hidden;
+    }
+
+    .topbar {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .select-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+
+    select {
+      flex: 1;
+      min-width: 0;
+      height: 30px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-secondary);
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 12.5px;
+      outline: none;
+    }
+
+    select:focus {
+      border-color: var(--accent);
+    }
+
+    .icon-btn {
+      height: 30px;
+      padding: 0 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-secondary);
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 12px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.12s, border-color 0.12s;
+    }
+
+    .icon-btn:hover:not(:disabled) {
+      background: var(--bg-tertiary);
+      border-color: var(--accent);
+    }
+
+    .icon-btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .status-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+
+    .status-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--text-tertiary);
+    }
+
+    .dot.ready {
+      background: var(--success);
+    }
+
+    .dot.running {
+      background: var(--warning);
+      animation: pulse 1.4s infinite ease-in-out;
+    }
+
+    .dot.loading {
+      background: var(--accent);
+      animation: pulse 0.9s infinite ease-in-out;
+    }
+
+    .dot.error {
+      background: var(--danger);
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.32; }
+    }
+
+    .link-btn {
+      background: none;
+      border: none;
+      padding: 0;
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 11.5px;
+      cursor: pointer;
+      text-decoration: underline;
+      text-underline-offset: 2px;
+      flex-shrink: 0;
+    }
+
+    .link-btn:hover {
+      color: var(--accent);
+    }
+
+    .candidates-area {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding-right: 2px;
+    }
+
+    .card {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding: 9px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-secondary);
+      cursor: pointer;
+      text-align: left;
+      transition: border-color 0.12s, background 0.12s;
+      user-select: none;
+    }
+
+    .card:hover {
+      border-color: var(--accent);
+    }
+
+    .card.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+
+    .card-tag {
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+
+    .card.active .card-tag {
+      color: var(--accent);
+    }
+
+    .tab-hint {
+      font-size: 10.5px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      border: 1px solid var(--border-primary);
+      color: var(--text-tertiary);
+    }
+
+    .card.active .tab-hint {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .card-text {
+      font-size: 13px;
+      color: var(--text-primary);
+      word-break: break-word;
+    }
+
+    .empty-box {
+      padding: 14px 12px;
+      border-radius: 8px;
+      border: 1px dashed var(--border-primary);
+      background: var(--bg-secondary);
+      color: var(--text-secondary);
+      font-size: 12px;
+      line-height: 1.55;
+    }
+
+    .empty-box.error {
+      border-color: var(--danger);
+      color: var(--danger);
+    }
+
+    .composer {
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      padding-top: 8px;
+      border-top: 1px solid var(--border-primary);
+    }
+
+    .composer-label-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+
+    textarea {
+      width: 100%;
+      min-height: 66px;
+      max-height: 130px;
+      resize: vertical;
+      padding: 8px 9px;
+      border-radius: 7px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-secondary);
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 13px;
+      line-height: 1.45;
+      outline: none;
+    }
+
+    textarea:focus {
+      border-color: var(--accent);
+    }
+
+    .guard-banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid rgba(210, 153, 34, 0.45);
+      background: rgba(210, 153, 34, 0.1);
+      color: var(--warning);
+      font-size: 11.5px;
+      line-height: 1.4;
+    }
+
+    .guard-banner.visible {
+      display: flex;
+    }
+
+    .rebind-btn {
+      display: none;
+      flex-shrink: 0;
+      padding: 2px 8px;
+      border-radius: 4px;
+      border: 1px solid rgba(210, 153, 34, 0.65);
+      background: transparent;
+      color: var(--warning);
+      font-family: inherit;
+      font-size: 11px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .rebind-btn.visible {
+      display: inline-block;
+    }
+
+    .rebind-btn:hover {
+      background: rgba(210, 153, 34, 0.18);
+    }
+
+    .action-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn-primary {
+      flex: 1;
+      height: 32px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: var(--accent);
+      color: #0b1220;
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: opacity 0.12s;
+    }
+
+    html[data-theme="light"] .btn-primary {
+      color: #ffffff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      opacity: 0.9;
+    }
+
+    .btn-primary:disabled {
+      opacity: 0.42;
+      cursor: not-allowed;
+    }
+
+    .btn-secondary {
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-secondary);
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+
+    .btn-secondary:hover:not(:disabled) {
+      background: var(--bg-tertiary);
+      border-color: var(--accent);
+    }
+
+    .btn-secondary:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .toast {
+      font-size: 11.5px;
+      color: var(--accent);
+      min-height: 16px;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="topbar">
+      <div class="select-row">
+        <select id="session-select" aria-label="选择或绑定主对话">
+          <option value="__pending__">正在绑定当前主对话…</option>
+        </select>
+        <button id="btn-refresh" class="icon-btn" type="button" title="立即重新生成 3 条候选下一句">刷新 / 换一批</button>
+      </div>
+      <div class="status-row">
+        <div class="status-left">
+          <span id="status-dot" class="dot"></span>
+          <span id="status-text">正在连接宿主…</span>
+        </div>
+        <button id="btn-persona" class="link-btn" type="button" title="在侧边栏打开外置个人沟通画像文件">沟通画像</button>
+      </div>
+    </div>
+
+    <div id="candidates-area" class="candidates-area" role="listbox" aria-label="候选下一句列表">
+      <div class="empty-box">正在读取最近更新的顶层主对话…</div>
+    </div>
+
+    <div class="composer">
+      <div class="composer-label-row">
+        <span>按 <code>Tab</code> 循环切换填入，可直接编辑</span>
+        <span id="toast-msg" class="toast"></span>
+      </div>
+      <textarea
+        id="composer-input"
+        rows="3"
+        placeholder="按 Tab 填入候选下一句，或直接修改后按 Ctrl+Enter 发送…"
+      ></textarea>
+      <div id="guard-banner" class="guard-banner">
+        <span id="guard-text"></span>
+        <button id="btn-rebind-window" class="rebind-btn" type="button">设为本窗口</button>
+      </div>
+      <div class="action-row">
+        <button id="btn-send" class="btn-primary" type="button" disabled>发送 (Ctrl+Enter)</button>
+        <button id="btn-copy" class="btn-secondary" type="button" disabled>一键复制</button>
+      </div>
+    </div>
+  </div>
+  <!-- INLINE_BUNDLE_SCRIPT -->
+</body>
+</html>
