@@ -3,9 +3,9 @@
 [![Tests](https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/actions/workflows/tests.yml/badge.svg)](https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
-> An `aux_pane` **MCP App** plugin for Google Antigravity (`v0.3.0`) that predicts **3–4 ranked, scene-adaptive next user prompts** (inspired by Claude Code Prompt Suggestion & Open WebUI Follow-Up), with **draft keyword expansion**, a **persisted model switcher**, and a **6-key one-click quick-phrase keypad**.
+> An `aux_pane` **MCP App** plugin for Google Antigravity (`v0.4.0`) that predicts **3–4 ranked, scene-adaptive next user prompts** using **Gemini 4 / Interactions API** with **configurable thinking depth**, **draft keyword expansion**, and a **6-key one-click quick-phrase keypad**.
 >
-> 为 Google Antigravity 打造的右侧边栏 **MCP App** 下一句预测插件（`v0.3.0`）：打开即锁定当前顶层主对话，结合首轮目标与你的真实短句风格按概率输出 **3–4 条场景自适应短句**，支持 **草稿关键词扩写**、**顶栏模型切换** 和底部 **6 键单击即发常用语键盘**。
+> 为 Google Antigravity 打造的右侧边栏 **MCP App** 下一句预测插件（`v0.4.0`）：默认接入 **Gemini 4 Hydrogen** 与 **Interactions API**（支持 **极简 / 低 / 中 / 高** 四档思考深度与 7 个模型切换、强模型优先自动降级），配合首轮目标与真实短句风格按概率输出 **3–4 条场景自适应短句**、草稿关键词扩写与底部 **6 键单击即发常用语键盘**。
 
 ---
 
@@ -21,8 +21,10 @@
   - Bottom `3 × 2` keypad defaults to: `继续`、`Review 改动`、`跑测试贴结果`、`说人话讲重点`、`只改这处别加戏`、`核对并 commit`.
   - **Single-click sends immediately** when safely bound to the current conversation; falls back to fill + clipboard copy when anti-cross-talk guard is active.
   - Click **「自定义」** to edit labels and phrases inline (persisted to `${PLUGIN_DATA}/ui_prefs.json`, zero `localStorage`).
-- **Model switcher / 顶栏模型切换**
-  - Switch between `gemini-3.1-flash-lite-preview` (default, fastest), `gemini-3.5-flash-lite`, and `gemini-helium` (with automatic HTTP 404 fallback where applicable). Choice persists in `${PLUGIN_DATA}/ui_prefs.json`.
+- **Gemini 4 / Interactions API & thinking depth / 强推理模型与思考深度可调**
+  - Supports `/v1beta/interactions` (`store: false`, `Api-Revision: 2026-05-20`) with automatic fallback to `generateContent` and a tiered strong-model-first cascade (`4 Carbon` / `4 Neon` / `Helium` / `4 Hydrogen` → `3 Flash` → `Flash-Lite 3.5` → `Flash-Lite 3.1`) on `429`/`503`/timeout.
+  - Default model: `gemini-4-hydrogen` with `thinking_level: medium` (`minimal` / `low` / `medium` / `high` selectable in-panel; persisted in `${PLUGIN_DATA}/ui_prefs.json`).
+  - Dynamic `maxOutputTokens` (`800` / `2048` / `4096` / `8192`) and `{ thought: true }` part filtering so deep reasoning never clips JSON output.
 - **Lock-on binding & anti-cross-talk / 打开即锁定与防串台保护**
   - Filters out `/btw` side questions (`step_index > 0`) and `SYSTEM_MESSAGE` subagent trajectories; drops intermediate background-wait chatter before `SYSTEM_MESSAGE` wakeups.
   - Defaults to locked mode (`followLatest = false`). Switching to preview another conversation disables direct send (`app.sendMessage()`) and shows safe copy + **Set as this window** rebind.

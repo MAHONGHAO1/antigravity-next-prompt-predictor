@@ -300,31 +300,93 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
       "未改动的旧版默认模板应自动升级到 v0.3.0"
     );
 
-    // prefs 持久化读写
+    // prefs 持久化读写（含 thinkingLevel 与旧版 v0.3.x 平滑升级）
     const defPrefs = loadUiPrefs(prefsPath);
     assert.equal(defPrefs.quickPhrases.length, 6);
+    assert.equal(defPrefs.model, "gemini-4-hydrogen");
+    assert.equal(defPrefs.thinkingLevel, "medium");
+
+    const legacyPrefsPath = path.join(dataDir, "legacy_prefs.json");
+    fs.writeFileSync(
+      legacyPrefsPath,
+      JSON.stringify({ model: "gemini-3.1-flash-lite-preview", quickPhrases: DEFAULT_QUICK_PHRASES }),
+      "utf8"
+    );
+    assert.equal(
+      loadUiPrefs(legacyPrefsPath).model,
+      "gemini-4-hydrogen",
+      "无 thinkingLevel 字段的旧版 v0.3.x 默认模型应平滑升至 gemini-4-hydrogen"
+    );
+
     const savedPrefs = saveUiPrefs(prefsPath, {
-      model: "gemini-helium",
+      model: "gemini-4-neon",
+      thinkingLevel: "high",
       quickPhrases: [{ label: "跑单测", text: "跑一下单元测试并贴输出。" }],
     });
-    assert.equal(savedPrefs.model, "gemini-helium");
+    assert.equal(savedPrefs.model, "gemini-4-neon");
+    assert.equal(savedPrefs.thinkingLevel, "high");
     assert.equal(savedPrefs.quickPhrases[0].label, "跑单测");
-    assert.equal(loadUiPrefs(prefsPath).model, "gemini-helium");
+    assert.equal(loadUiPrefs(prefsPath).model, "gemini-4-neon");
+    assert.equal(loadUiPrefs(prefsPath).thinkingLevel, "high");
 
-    // 场景自适应 4 条 + HTTP 503 自动降级回退 + Helium MINIMAL 思考 + quick_keypad_phrases / initial_goal 注入校验
+    // 强模型优先级联：4-neon (interactions 429) -> 4-hydrogen (generateContent 200, 过滤 thought part)
     let callCount = 0;
     const seenEndpoints = [];
     const seenPrompts = [];
-    const seenThinkingLevels = [];
-    const mockTransport = async (endpoint, body, usedModel) => {
+    const seenMeta = [];
+    const mockTransport = async (endpoint, body, usedModel, meta = {}) => {
       callCount += 1;
       seenEndpoints.push(endpoint);
-      seenPrompts.push(body?.contents?.[0]?.parts?.[0]?.text || "");
-      seenThinkingLevels.push(body?.generationConfig?.thinkingConfig?.thinkingLevel || "");
-      if (usedModel === "gemini-helium") {
+      seenPrompts.push(
+        typeof body?.input === "string"
+          ? body.input
+          : body?.contents?.[0]?.parts?.[0]?.text || ""
+      );
+      seenMeta.push({
+        model: usedModel,
+        api: meta.api,
+        headers: meta.headers,
+        store: body?.store,
+        maxTokens:
+          body?.generation_config?.max_output_tokens ||
+          body?.generationConfig?.maxOutputTokens ||
+          0,
+        thinkingLevel:
+          body?.generation_config?.thinking_level ||
+          body?.generationConfig?.thinkingConfig?.thinkingLevel ||
+          "",
+      });
+      if (usedModel === "gemini-4-neon") {
         return {
-          statusCode: 503,
-          body: '{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}',
+          statusCode: 429,
+          body: '{"error":{"code":429,"message":"quota exceeded","status":"RESOURCE_EXHAUSTED"}}',
+        };
+      }
+      if (meta.api === "interactions") {
+        return {
+          statusCode: 200,
+          body: JSON.stringify({
+            steps: [
+              { type: "thought", summary: "internal reasoning" },
+              {
+                type: "model_output",
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      scene: "draft_expand",
+                      candidates: [
+                        { tag: "直白扩写", text: "关于断网兜底，按最小方案补个超时重试。" },
+                        { tag: "追问证据", text: "断网时现在真实报错是什么？贴出来看看。" },
+                        { tag: "收束范围", text: "只修断网超时，别动其他模块。" },
+                        { tag: "补测试", text: "给断网超时补一条离线单测。" },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            ],
+          }),
         };
       }
       return {
@@ -334,11 +396,10 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
             {
               content: {
                 parts: [
+                  { thought: true, text: "INTERNAL THOUGHT MUST BE IGNORED" },
                   {
                     text: JSON.stringify({
-                      scene: body?.contents?.[0]?.parts?.[0]?.text?.includes("<draft_hint>")
-                        ? "draft_expand"
-                        : "verify_or_probe",
+                      scene: "verify_or_probe",
                       candidates: [
                         { tag: "直接拍板", text: "1. **按这个最小方案改，跑完贴输出。**" },
                         { tag: "追问边界", text: "断网或没权限时会不会卡死？" },
@@ -360,20 +421,29 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
       brainDir,
       personaPath: userPersonaPath,
       defaultPersonaPath: templatePath,
-      model: "gemini-helium",
+      model: "gemini-4-neon",
+      thinkingLevel: "high",
       quickPhrases: DEFAULT_QUICK_PHRASES,
       customTransport: mockTransport,
     });
-    assert.equal(seenThinkingLevels[0], "MINIMAL", "gemini-helium 应启用 MINIMAL thinking 降低延迟");
-    assert.equal(first.model, "gemini-3.5-flash-lite", "503 应自动回退至 gemini-3.5-flash-lite");
+    assert.equal(seenMeta[0].api, "interactions");
+    assert.equal(seenMeta[0].store, false);
+    assert.equal(seenMeta[0].headers?.["Api-Revision"], "2026-05-20");
+    assert.equal(seenMeta[0].thinkingLevel, "high");
+    assert.equal(seenMeta[0].maxTokens, 8192);
+    assert.equal(first.model, "gemini-4-hydrogen", "4-neon 429 应优先回退到 4-hydrogen 而不是 Flash-Lite");
+    assert.equal(first.modelLabel, "4 Hydrogen");
+    assert.equal(first.apiUsed, "generateContent");
     assert.equal(first.fallbackUsed, true);
-    assert.equal(first.fallbackReason, "HTTP 503");
+    assert.equal(first.fallbackReason, "HTTP 429");
+    assert.equal(seenMeta[1].thinkingLevel, "HIGH");
     assert.equal(first.candidates.length, 4);
     assert.equal(first.candidates[0].label, "★ 直接拍板");
     assert.equal(first.candidates[0].text, "按这个最小方案改，跑完贴输出。");
     assert.equal(first.fromCache, false);
     assert.ok(seenPrompts[1].includes("<initial_goal>"));
     assert.ok(seenPrompts[1].includes("<quick_keypad_phrases>"));
+    assert.ok(seenPrompts[1].includes("<thinking_focus>"));
     assert.equal(callCount, 2);
 
     // 全部备用模型都返回 503 时，应返回友好中文提示而非原始 JSON
@@ -384,7 +454,8 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
           brainDir,
           personaPath: userPersonaPath,
           defaultPersonaPath: templatePath,
-          model: "gemini-helium",
+          model: "gemini-4-hydrogen",
+          thinkingLevel: "medium",
           forceRefresh: true,
           customTransport: async () => ({
             statusCode: 503,
@@ -395,33 +466,37 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
         err.message.includes("高峰繁忙 (503)") && !err.message.includes('"error"')
     );
 
-    // 同一请求模型未强制刷新命中缓存
+    // 同一请求模型与思考深度未强制刷新命中缓存
     const second = await predictNextSentences({
       conversationId: FIXTURE_IDS.mainReady,
       brainDir,
       personaPath: userPersonaPath,
       defaultPersonaPath: templatePath,
-      model: "gemini-helium",
+      model: "gemini-4-neon",
+      thinkingLevel: "high",
       quickPhrases: DEFAULT_QUICK_PHRASES,
       customTransport: mockTransport,
     });
     assert.equal(second.fromCache, true);
     assert.equal(callCount, 2);
 
-    // draftHint 草稿扩写不走缓存并注入 <draft_hint>
+    // Interactions API steps 解析 + draftHint 草稿扩写不走缓存
     const expanded = await predictNextSentences({
       conversationId: FIXTURE_IDS.mainReady,
       brainDir,
       personaPath: userPersonaPath,
       defaultPersonaPath: templatePath,
       model: GEMINI_MODEL,
+      thinkingLevel: "medium",
       draftHint: "断网兜底",
       customTransport: mockTransport,
     });
+    assert.equal(expanded.apiUsed, "interactions");
     assert.equal(expanded.isDraftExpand, true);
     assert.equal(expanded.scene, "draft_expand");
     assert.equal(expanded.fromCache, false);
     assert.ok(seenPrompts[2].includes("<draft_hint>\n断网兜底\n</draft_hint>"));
+    assert.equal(seenMeta[2].maxTokens, 4096);
     assert.equal(callCount, 3);
   } finally {
     fs.rmSync(brainDir, { recursive: true, force: true });

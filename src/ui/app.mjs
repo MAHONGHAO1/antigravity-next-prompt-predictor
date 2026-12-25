@@ -7,9 +7,20 @@ import {
 const POLL_INTERVAL_MS = 2500;
 
 const FALLBACK_MODEL_OPTIONS = [
-  { id: "gemini-3.1-flash-lite-preview", label: "Flash-Lite 3.1 · 极速" },
-  { id: "gemini-3.5-flash-lite", label: "Flash-Lite 3.5 · 轻量" },
-  { id: "gemini-helium", label: "Helium (Flash) · 更准" },
+  { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen · 强推理", shortLabel: "4 Hydrogen" },
+  { id: "gemini-3-flash-preview", label: "Gemini 3 Flash · 稳快推理", shortLabel: "3 Flash" },
+  { id: "gemini-helium", label: "Gemini Helium · 均衡日常", shortLabel: "Helium" },
+  { id: "gemini-4-neon", label: "Gemini 4 Neon · 旗舰快思考", shortLabel: "4 Neon" },
+  { id: "gemini-4-carbon", label: "Gemini 4 Carbon · 顶级深思考", shortLabel: "4 Carbon" },
+  { id: "gemini-3.5-flash-lite", label: "Flash-Lite 3.5 · 轻量快速", shortLabel: "Flash-Lite 3.5" },
+  { id: "gemini-3.1-flash-lite-preview", label: "Flash-Lite 3.1 · 极速兜底", shortLabel: "Flash-Lite 3.1" },
+];
+
+const FALLBACK_THINKING_OPTIONS = [
+  { id: "minimal", label: "思考: 极简" },
+  { id: "low", label: "思考: 低" },
+  { id: "medium", label: "思考: 中" },
+  { id: "high", label: "思考: 高" },
 ];
 
 const DEFAULT_QUICK_PHRASES = [
@@ -38,6 +49,7 @@ const DEFAULT_QUICK_PHRASES = [
 
 const elSelect = document.getElementById("session-select");
 const elModelSelect = document.getElementById("model-select");
+const elThinkingSelect = document.getElementById("thinking-select");
 const elBtnRefresh = document.getElementById("btn-refresh");
 const elBtnPersona = document.getElementById("btn-persona");
 const elStatusDot = document.getElementById("status-dot");
@@ -76,6 +88,8 @@ const state = {
   personaFileUri: "",
   modelOptions: FALLBACK_MODEL_OPTIONS,
   selectedModel: FALLBACK_MODEL_OPTIONS[0].id,
+  thinkingLevelOptions: FALLBACK_THINKING_OPTIONS,
+  thinkingLevel: "medium",
   quickPhrases: DEFAULT_QUICK_PHRASES.map((p) => ({ ...p })),
   prefsHydrated: false,
   keypadEditorOpen: false,
@@ -99,6 +113,8 @@ let lastSelectSig = "";
 let selectDirty = false;
 let lastModelSelectSig = "";
 let modelSelectDirty = false;
+let lastThinkingSelectSig = "";
+let thinkingSelectDirty = false;
 let lastKeypadSig = "";
 let lastCandidatesSig = "";
 let lastGuardSig = "";
@@ -285,7 +301,7 @@ function renderModelSelect() {
   for (const opt of options) {
     const el = document.createElement("option");
     el.value = opt.id;
-    el.textContent = opt.label.replace(/\s*·\s*.*$/, "");
+    el.textContent = opt.label;
     el.title = opt.label;
     fragment.appendChild(el);
   }
@@ -298,6 +314,36 @@ function renderModelSelect() {
 
   elModelSelect.replaceChildren(fragment);
   elModelSelect.value = state.selectedModel;
+}
+
+function renderThinkingSelect() {
+  if (!elThinkingSelect) return;
+  const options = state.thinkingLevelOptions.length
+    ? state.thinkingLevelOptions
+    : FALLBACK_THINKING_OPTIONS;
+  const nextSig = JSON.stringify({
+    selected: state.thinkingLevel,
+    opts: options.map((t) => [t.id, t.label]),
+  });
+
+  if (nextSig === lastThinkingSelectSig) return;
+  if (document.activeElement === elThinkingSelect) {
+    thinkingSelectDirty = true;
+    return;
+  }
+
+  lastThinkingSelectSig = nextSig;
+  thinkingSelectDirty = false;
+
+  const fragment = document.createDocumentFragment();
+  for (const opt of options) {
+    const el = document.createElement("option");
+    el.value = opt.id;
+    el.textContent = opt.label;
+    fragment.appendChild(el);
+  }
+  elThinkingSelect.replaceChildren(fragment);
+  elThinkingSelect.value = state.thinkingLevel;
 }
 
 function renderSessionSelect() {
@@ -645,6 +691,7 @@ async function savePrefsToServer(partial) {
     if (!res?.isError && res?.structuredContent?.prefs) {
       const prefs = res.structuredContent.prefs;
       if (prefs.model) state.selectedModel = prefs.model;
+      if (prefs.thinkingLevel) state.thinkingLevel = prefs.thinkingLevel;
       if (Array.isArray(prefs.quickPhrases)) {
         state.quickPhrases = prefs.quickPhrases;
       }
@@ -738,7 +785,7 @@ async function copyText(text, okMsg = "已复制到剪贴板") {
 }
 
 const app = new App(
-  { name: "NextPromptPredictor", version: "0.3.1" },
+  { name: "NextPromptPredictor", version: "0.4.0" },
   {},
   { autoResize: false }
 );
@@ -766,6 +813,7 @@ async function triggerPrediction({
       conversationId,
       forceRefresh,
       model: state.selectedModel,
+      thinkingLevel: state.thinkingLevel,
     };
     if (draftHint) {
       args.draftHint = draftHint;
@@ -792,7 +840,8 @@ async function triggerPrediction({
         state.candidates = sc.candidates;
         state.basedOnStepIndex = sc.basedOnStepIndex;
         state.isDraftExpand = Boolean(sc.isDraftExpand);
-        state.fallbackNotice = sc.fallbackUsed ? "已自动回退 Flash-Lite" : "";
+        const usedLabel = sc.modelLabel || sc.model || "备用模型";
+        state.fallbackNotice = sc.fallbackUsed ? `已切至 ${usedLabel}` : "";
         state.errorText = "";
 
         if (hadEmptyInput || wasMatchingOldCandidate || (forceRefresh && !draftHint)) {
@@ -803,7 +852,7 @@ async function triggerPrediction({
           renderCandidates();
         }
         if (sc.fallbackUsed) {
-          showToast("所选模型繁忙，本次已自动回退至备用模型", 3200);
+          showToast(`所选模型繁忙或受限，已自动切至 ${usedLabel}`, 3400);
         } else if (draftHint) {
           showToast("已按草稿扩写 4 条");
         } else if (forceRefresh) {
@@ -840,9 +889,22 @@ function applyServerState(sc, isInit = false) {
     state.modelOptions = sc.modelOptions;
   }
 
+  if (
+    Array.isArray(sc.thinkingLevelOptions) &&
+    sc.thinkingLevelOptions.length > 0
+  ) {
+    state.thinkingLevelOptions = sc.thinkingLevelOptions;
+  }
+
   if (sc.prefs && !state.prefsSaveInFlight) {
     if (sc.prefs.model && (!state.prefsHydrated || !modelSelectDirty)) {
       state.selectedModel = sc.prefs.model;
+    }
+    if (
+      sc.prefs.thinkingLevel &&
+      (!state.prefsHydrated || !thinkingSelectDirty)
+    ) {
+      state.thinkingLevel = sc.prefs.thinkingLevel;
     }
     if (Array.isArray(sc.prefs.quickPhrases) && !state.keypadEditorOpen) {
       state.quickPhrases = sc.prefs.quickPhrases;
@@ -925,6 +987,7 @@ function applyServerState(sc, isInit = false) {
 
   renderSessionSelect();
   renderModelSelect();
+  renderThinkingSelect();
   renderKeypad();
   renderStatus();
   renderCandidates();
@@ -934,7 +997,7 @@ function applyServerState(sc, isInit = false) {
     state.activeConversationId &&
     typeof state.latestReadyPlannerStepIndex === "number"
   ) {
-    const readyKey = `${state.activeConversationId}:${state.latestReadyPlannerStepIndex}:${state.selectedModel}`;
+    const readyKey = `${state.activeConversationId}:${state.latestReadyPlannerStepIndex}:${state.selectedModel}:${state.thinkingLevel}`;
     const cacheUpToDate =
       state.candidates.length > 0 &&
       state.basedOnStepIndex === state.latestReadyPlannerStepIndex &&
@@ -1118,6 +1181,28 @@ elModelSelect.addEventListener("change", async () => {
   }
 });
 
+if (elThinkingSelect) {
+  elThinkingSelect.addEventListener("blur", () => {
+    if (thinkingSelectDirty) renderThinkingSelect();
+  });
+
+  elThinkingSelect.addEventListener("change", async () => {
+    const nextLevel = elThinkingSelect.value;
+    if (!nextLevel || nextLevel === state.thinkingLevel) return;
+    state.thinkingLevel = nextLevel;
+    state.lastPredictedReadyKey = "";
+    await savePrefsToServer({ thinkingLevel: nextLevel });
+    renderThinkingSelect();
+    if (state.activeConversationId) {
+      void triggerPrediction({
+        conversationId: state.activeConversationId,
+        forceRefresh: true,
+        draftHint: getDraftExpandHint(),
+      });
+    }
+  });
+}
+
 elBtnRebindWindow.addEventListener("click", () => {
   if (!state.activeConversationId || state.hostConversationId) return;
   state.panelBoundConversationId = state.activeConversationId;
@@ -1228,6 +1313,7 @@ async function bootstrap() {
   try {
     // 立即先渲染默认常用语键位，确保首帧即可见
     renderModelSelect();
+    renderThinkingSelect();
     renderKeypad();
 
     await app.connect();

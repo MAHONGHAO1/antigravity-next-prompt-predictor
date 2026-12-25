@@ -14,6 +14,7 @@ import {
   DEFAULT_TEMPLATE_PERSONA_PATH,
   MODEL_OPTIONS,
   PROJECT_ROOT,
+  THINKING_LEVEL_OPTIONS,
   ensurePersonaFile,
   getTranscriptPath,
   inspectTranscriptSummary,
@@ -188,6 +189,8 @@ async function buildPollState(
     hasApiKey: Boolean(resolveGeminiApiKey()),
     model: prefs.model,
     modelOptions: MODEL_OPTIONS,
+    thinkingLevel: prefs.thinkingLevel,
+    thinkingLevelOptions: THINKING_LEVEL_OPTIONS,
     prefs,
     personaPath: effectivePersonaPath,
     personaFileUri: pathToFileURL(effectivePersonaPath).href,
@@ -209,7 +212,7 @@ export function createPredictorServer(customOpts = {}) {
   const server = new Server(
     {
       name: "next-prompt-predictor",
-      version: "0.3.1",
+      version: "0.4.0",
     },
     {
       capabilities: {
@@ -343,6 +346,9 @@ export function createPredictorServer(customOpts = {}) {
               model: {
                 type: "string",
               },
+              thinkingLevel: {
+                type: "string",
+              },
               draftHint: {
                 type: "string",
               },
@@ -367,6 +373,9 @@ export function createPredictorServer(customOpts = {}) {
             type: "object",
             properties: {
               model: {
+                type: "string",
+              },
+              thinkingLevel: {
                 type: "string",
               },
               quickPhrases: {
@@ -459,6 +468,10 @@ export function createPredictorServer(customOpts = {}) {
           typeof args.model === "string" && args.model.trim()
             ? args.model.trim()
             : prefs.model;
+        const requestedThinking =
+          typeof args.thinkingLevel === "string" && args.thinkingLevel.trim()
+            ? args.thinkingLevel.trim()
+            : prefs.thinkingLevel;
         const draftHint =
           typeof args.draftHint === "string" ? args.draftHint : "";
         const prediction = await predictNextSentences({
@@ -468,6 +481,7 @@ export function createPredictorServer(customOpts = {}) {
           defaultPersonaPath:
             config.defaultPersonaPath || DEFAULT_TEMPLATE_PERSONA_PATH,
           model: requestedModel,
+          thinkingLevel: requestedThinking,
           draftHint,
           quickPhrases: prefs.quickPhrases,
           forceRefresh: Boolean(args.forceRefresh),
@@ -484,6 +498,10 @@ export function createPredictorServer(customOpts = {}) {
       if (toolName === "app_save_prefs") {
         const saved = saveUiPrefs(config.prefsPath, {
           model: typeof args.model === "string" ? args.model : undefined,
+          thinkingLevel:
+            typeof args.thinkingLevel === "string"
+              ? args.thinkingLevel
+              : undefined,
           quickPhrases: Array.isArray(args.quickPhrases)
             ? args.quickPhrases
             : undefined,

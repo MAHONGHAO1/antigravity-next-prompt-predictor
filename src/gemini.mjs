@@ -16,29 +16,79 @@ import {
   inspectTranscriptSummary,
 } from "./transcript.mjs";
 
-export const GEMINI_MODEL = "gemini-3.1-flash-lite-preview";
+export const GEMINI_MODEL = "gemini-4-hydrogen";
+export const DEFAULT_THINKING_LEVEL = "medium";
+
+export const THINKING_LEVEL_OPTIONS = [
+  { id: "minimal", label: "思考: 极简" },
+  { id: "low", label: "思考: 低" },
+  { id: "medium", label: "思考: 中" },
+  { id: "high", label: "思考: 高" },
+];
 
 export const MODEL_OPTIONS = [
   {
-    id: "gemini-3.1-flash-lite-preview",
-    label: "Flash-Lite 3.1 · 极速",
+    id: "gemini-4-hydrogen",
+    label: "Gemini 4 Hydrogen · 强推理",
+    shortLabel: "4 Hydrogen",
+    api: "interactions",
+    supportsThinking: true,
   },
   {
-    id: "gemini-3.5-flash-lite",
-    label: "Flash-Lite 3.5 · 轻量",
-    fallbackId: "gemini-3.1-flash-lite-preview",
+    id: "gemini-3-flash-preview",
+    label: "Gemini 3 Flash · 稳快推理",
+    shortLabel: "3 Flash",
+    api: "generateContent",
+    supportsThinking: true,
   },
   {
     id: "gemini-helium",
-    label: "Helium (Flash) · 更准",
-    fallbackId: "gemini-3-flash-preview",
+    label: "Gemini Helium · 均衡日常",
+    shortLabel: "Helium",
+    api: "interactions",
+    supportsThinking: true,
+  },
+  {
+    id: "gemini-4-neon",
+    label: "Gemini 4 Neon · 旗舰快思考",
+    shortLabel: "4 Neon",
+    api: "interactions",
+    supportsThinking: true,
+  },
+  {
+    id: "gemini-4-carbon",
+    label: "Gemini 4 Carbon · 顶级深思考",
+    shortLabel: "4 Carbon",
+    api: "interactions",
+    supportsThinking: true,
+  },
+  {
+    id: "gemini-3.5-flash-lite",
+    label: "Flash-Lite 3.5 · 轻量快速",
+    shortLabel: "Flash-Lite 3.5",
+    api: "generateContent",
+    supportsThinking: false,
+  },
+  {
+    id: "gemini-3.1-flash-lite-preview",
+    label: "Flash-Lite 3.1 · 极速兜底",
+    shortLabel: "Flash-Lite 3.1",
+    api: "generateContent",
+    supportsThinking: false,
   },
 ];
 
+const THINKING_BUDGETS = {
+  minimal: { maxOutputTokens: 800, primaryMs: 9_000, finalMs: 14_000 },
+  low: { maxOutputTokens: 2048, primaryMs: 11_000, finalMs: 16_000 },
+  medium: { maxOutputTokens: 4096, primaryMs: 16_000, finalMs: 22_000 },
+  high: { maxOutputTokens: 8192, primaryMs: 26_000, finalMs: 35_000 },
+};
+
 const PROXY_CONNECT_TIMEOUT_MS = 2000;
-const PRIMARY_WITH_FALLBACK_TIMEOUT_MS = 7500;
-const UPSTREAM_REQUEST_TIMEOUT_MS = 14_000;
+const INTERACTIONS_API_REVISION = "2026-05-20";
 const RETRYABLE_STATUS_CODES = new Set([404, 408, 429, 500, 502, 503, 504]);
+const API_KEY_CACHE_TTL_MS = 30_000;
 
 const DEFAULT_RANK_LABELS = ["首推下一步", "备选追问", "备选动作", "备选收束"];
 
@@ -51,12 +101,56 @@ const SCENE_ENUM = [
   "draft_expand",
 ];
 
-// 内存结果缓存：同一会话同一 anchorStep 且画像文件未改动时不重复消耗配额
+const CANDIDATE_JSON_SCHEMA = {
+  type: "object",
+  properties: {
+    scene: {
+      type: "string",
+      enum: SCENE_ENUM,
+    },
+    candidates: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          tag: { type: "string" },
+          text: { type: "string" },
+        },
+        required: ["tag", "text"],
+      },
+    },
+  },
+  required: ["scene", "candidates"],
+};
+
+const VALID_THINKING_IDS = new Set(THINKING_LEVEL_OPTIONS.map((t) => t.id));
+
+// 内存结果缓存：同一会话同一 anchorStep、画像mtime、模型与思考深度未变时不重复消耗配额
 const predictionCache = new Map();
 const MAX_CACHE_ENTRIES = 32;
 
-let cachedUserApiKey = null;
+let cachedUserApiKey = { checkedAt: 0, key: "" };
 let cachedWinProxy = { checkedAt: 0, proxyUrl: null };
+
+function normalizeThinkingLevel(raw) {
+  const s = String(raw ?? "")
+    .trim()
+    .toLowerCase();
+  if (VALID_THINKING_IDS.has(s)) return s;
+  return DEFAULT_THINKING_LEVEL;
+}
+
+function getModelMeta(modelId) {
+  return (
+    MODEL_OPTIONS.find((m) => m.id === modelId) || {
+      id: modelId,
+      label: modelId,
+      shortLabel: modelId,
+      api: "generateContent",
+      supportsThinking: false,
+    }
+  );
+}
 
 /**
  * 脱敏所有日志与错误文本，严禁任何 API Key、CSRF Token 或代理凭证出现在返回或日志中
@@ -83,14 +177,18 @@ export function redactSecrets(input, extraSecrets = []) {
 }
 
 /**
- * 从进程环境变量读取 GEMINI_API_KEY；Windows 下若宿主子进程快照缺失则只读回退 HKCU\Environment
- * stdin 必须设为 ignore，避免 Windows MCP stdio 同步管道死锁
+ * 从进程环境变量读取 GEMINI_API_KEY；Windows 下若宿主子进程快照缺失或已更新则带 30s TTL 只读查询 HKCU\Environment
  */
 export function resolveGeminiApiKey() {
   const envKey = (process.env.GEMINI_API_KEY || "").trim();
   if (envKey) return envKey;
-  if (cachedUserApiKey) return cachedUserApiKey;
 
+  const now = Date.now();
+  if (now - cachedUserApiKey.checkedAt < API_KEY_CACHE_TTL_MS) {
+    return cachedUserApiKey.key;
+  }
+
+  let found = "";
   if (process.platform === "win32") {
     try {
       const stdout = execFileSync(
@@ -105,14 +203,14 @@ export function resolveGeminiApiKey() {
       );
       const match = stdout.match(/GEMINI_API_KEY\s+REG_(?:EXPAND_)?SZ\s+(.+)/i);
       if (match && match[1]) {
-        cachedUserApiKey = match[1].trim();
-        return cachedUserApiKey;
+        found = match[1].trim();
       }
     } catch {
-      // 忽略注册表无该键的情况
+      found = "";
     }
   }
-  return "";
+  cachedUserApiKey = { checkedAt: now, key: found };
+  return found;
 }
 
 function isHostBypassedByNoProxy(targetHostname, noProxyRaw) {
@@ -213,10 +311,7 @@ function sendHttpsViaConnectProxy(
   proxyUrl,
   headers,
   bodyStr,
-  {
-    connectTimeoutMs = PROXY_CONNECT_TIMEOUT_MS,
-    upstreamTimeoutMs = UPSTREAM_REQUEST_TIMEOUT_MS,
-  } = {}
+  { connectTimeoutMs = PROXY_CONNECT_TIMEOUT_MS, upstreamTimeoutMs = 22_000 } = {}
 ) {
   return new Promise((resolve, reject) => {
     const proxy = new URL(proxyUrl);
@@ -232,7 +327,9 @@ function sendHttpsViaConnectProxy(
       if (settled) return;
       settled = true;
       socket.destroy();
-      const wrapped = err?.stage ? err : makeStagedError(err?.message || String(err), stage);
+      const wrapped = err?.stage
+        ? err
+        : makeStagedError(err?.message || String(err), stage);
       reject(wrapped);
     };
 
@@ -281,7 +378,6 @@ function sendHttpsViaConnectProxy(
           return;
         }
 
-        // 阶段 2：隧道已建通，进入上游 TLS + Gemini 生成响应计时（失败不二次直连干等）
         stage = "upstream_request";
         socket.setTimeout(upstreamTimeoutMs);
 
@@ -335,12 +431,7 @@ function sendHttpsViaConnectProxy(
   });
 }
 
-function sendHttpsDirect(
-  targetUrl,
-  headers,
-  bodyStr,
-  timeoutMs = UPSTREAM_REQUEST_TIMEOUT_MS
-) {
+function sendHttpsDirect(targetUrl, headers, bodyStr, timeoutMs = 22_000) {
   return new Promise((resolve, reject) => {
     const req = https.request(
       {
@@ -379,13 +470,14 @@ async function postGeminiJson(
   endpoint,
   apiKey,
   payloadObj,
-  { upstreamTimeoutMs = UPSTREAM_REQUEST_TIMEOUT_MS } = {}
+  { upstreamTimeoutMs = 22_000, extraHeaders = {} } = {}
 ) {
   const targetUrl = new URL(endpoint);
   const bodyStr = JSON.stringify(payloadObj);
   const headers = {
     "Content-Type": "application/json",
     "x-goog-api-key": apiKey,
+    ...extraHeaders,
   };
 
   const proxyUrl = resolveOutboundProxyUrl(targetUrl.hostname);
@@ -396,7 +488,6 @@ async function postGeminiJson(
         upstreamTimeoutMs,
       });
     } catch (err) {
-      // 仅在代理连接/CONNECT 握手阶段失败时回退直连；上游请求超时直接抛出避免双倍干等
       if (err?.stage !== "proxy_connect") {
         throw err;
       }
@@ -408,7 +499,7 @@ async function postGeminiJson(
 function sanitizeCandidateLine(raw) {
   let s = String(raw ?? "")
     .replace(/\r?\n+/g, " ")
-    .replace(/^\s*(?:[\d①②③]+[.、)）]\s*|[-*•]\s*)/, "")
+    .replace(/^\s*(?:[\d①②③④]+[.、)）]\s*|[-*•]\s*)/, "")
     .replace(/\*\*/g, "")
     .replace(/^["'“”「」]+|["'“”「」]+$/g, "")
     .trim();
@@ -480,7 +571,9 @@ export function normalizeCandidates(rawParsed) {
   }
 
   if (normalized.length < 3) {
-    throw new Error(`模型返回的有效不重复候选句不足 3 条（实际 ${normalized.length} 条）`);
+    throw new Error(
+      `模型返回的有效不重复候选句不足 3 条（实际 ${normalized.length} 条）`
+    );
   }
 
   return normalized;
@@ -492,36 +585,200 @@ function stripLegacyFixedSlots(personaPrompt) {
     .trim();
 }
 
-function buildModelCascade(requestedModel) {
+function buildAttemptCascade(requestedModel) {
   const model = String(requestedModel || "").trim() || GEMINI_MODEL;
-  let list;
-  if (model === "gemini-helium") {
-    list = ["gemini-helium", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite-preview"];
+  const g4H = {
+    model: "gemini-4-hydrogen",
+    api: "generateContent",
+    supportsThinking: true,
+  };
+  const g3F = {
+    model: "gemini-3-flash-preview",
+    api: "generateContent",
+    supportsThinking: true,
+  };
+  const g35FL = {
+    model: "gemini-3.5-flash-lite",
+    api: "generateContent",
+    supportsThinking: false,
+  };
+  const g31FL = {
+    model: "gemini-3.1-flash-lite-preview",
+    api: "generateContent",
+    supportsThinking: false,
+  };
+
+  let raw;
+  if (model === "gemini-4-carbon") {
+    raw = [
+      { model: "gemini-4-carbon", api: "interactions", supportsThinking: true },
+      { model: "gemini-4-neon", api: "interactions", supportsThinking: true },
+      g4H,
+      g3F,
+      g35FL,
+      g31FL,
+    ];
+  } else if (model === "gemini-4-neon") {
+    raw = [
+      { model: "gemini-4-neon", api: "interactions", supportsThinking: true },
+      g4H,
+      g3F,
+      g35FL,
+      g31FL,
+    ];
+  } else if (model === "gemini-helium") {
+    raw = [
+      { model: "gemini-helium", api: "interactions", supportsThinking: true },
+      g4H,
+      g3F,
+      g35FL,
+      g31FL,
+    ];
+  } else if (model === "gemini-4-hydrogen") {
+    raw = [
+      {
+        model: "gemini-4-hydrogen",
+        api: "interactions",
+        supportsThinking: true,
+      },
+      g4H,
+      g3F,
+      g35FL,
+      g31FL,
+    ];
+  } else if (model === "gemini-3-flash-preview") {
+    raw = [g3F, g4H, g35FL, g31FL];
   } else if (model === "gemini-3.5-flash-lite") {
-    list = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite-preview"];
+    raw = [g35FL, g31FL];
   } else if (
     model === "gemini-3.1-flash-lite-preview" ||
     model === "gemini-3.1-flash-lite"
   ) {
-    list = [model, "gemini-3.5-flash-lite"];
+    raw = [
+      { model, api: "generateContent", supportsThinking: false },
+      g35FL,
+    ];
   } else {
-    list = [model, "gemini-3.1-flash-lite-preview"];
+    const meta = getModelMeta(model);
+    raw = [
+      { model, api: meta.api, supportsThinking: Boolean(meta.supportsThinking) },
+      g4H,
+      g31FL,
+    ];
   }
-  return [...new Set(list.filter(Boolean))];
+
+  const deduped = [];
+  for (const item of raw) {
+    const prev = deduped[deduped.length - 1];
+    if (prev && prev.model === item.model && prev.api === item.api) continue;
+    deduped.push(item);
+  }
+  return deduped;
+}
+
+function buildInteractionsRequest(attempt, { personaPrompt, userPrompt, thinkingLevel, maxOutputTokens }) {
+  return {
+    endpoint: "https://generativelanguage.googleapis.com/v1beta/interactions",
+    extraHeaders: { "Api-Revision": INTERACTIONS_API_REVISION },
+    body: {
+      model: attempt.model,
+      system_instruction: personaPrompt,
+      input: userPrompt,
+      store: false,
+      generation_config: {
+        thinking_level: thinkingLevel,
+        max_output_tokens: maxOutputTokens,
+      },
+      response_format: CANDIDATE_JSON_SCHEMA,
+    },
+  };
+}
+
+function buildGenerateContentRequest(
+  attempt,
+  { personaPrompt, userPrompt, thinkingLevel, maxOutputTokens, forceRefresh }
+) {
+  const generationConfig = {
+    maxOutputTokens,
+    responseMimeType: "application/json",
+    responseSchema: CANDIDATE_JSON_SCHEMA,
+  };
+  if (attempt.supportsThinking) {
+    generationConfig.thinkingConfig = {
+      thinkingLevel: thinkingLevel.toUpperCase(),
+    };
+  } else {
+    generationConfig.temperature = forceRefresh ? 0.72 : 0.35;
+  }
+
+  return {
+    endpoint: `https://generativelanguage.googleapis.com/v1beta/models/${attempt.model}:generateContent`,
+    extraHeaders: {},
+    body: {
+      systemInstruction: {
+        parts: [{ text: personaPrompt }],
+      },
+      contents: [
+        {
+          role: "user",
+          parts: [{ text: userPrompt }],
+        },
+      ],
+      generationConfig,
+    },
+  };
+}
+
+function extractTextFromInteractionsResponse(apiJson) {
+  const steps = Array.isArray(apiJson?.steps) ? apiJson.steps : [];
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i];
+    if (step?.type !== "model_output") continue;
+    const items = Array.isArray(step.content) ? step.content : [];
+    const text = items
+      .filter((c) => c?.type === "text" && typeof c.text === "string")
+      .map((c) => c.text)
+      .join("")
+      .trim();
+    if (text) return text;
+  }
+
+  const outputs = Array.isArray(apiJson?.outputs) ? apiJson.outputs : [];
+  for (let i = outputs.length - 1; i >= 0; i--) {
+    const out = outputs[i];
+    if (typeof out?.text === "string" && out.text.trim()) {
+      return out.text.trim();
+    }
+  }
+
+  if (typeof apiJson?.output_text === "string" && apiJson.output_text.trim()) {
+    return apiJson.output_text.trim();
+  }
+  return "";
+}
+
+function extractTextFromGenerateContentResponse(apiJson) {
+  const parts = apiJson?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return "";
+  return parts
+    .filter((p) => !p?.thought && typeof p?.text === "string")
+    .map((p) => p.text)
+    .join("")
+    .trim();
 }
 
 function formatFriendlyGeminiError(statusCode, rawBody, apiKey) {
   if (statusCode === 503) {
-    return "Gemini 当前模型高峰繁忙 (503)，已重试备用模型仍繁忙，请稍后点「换一批」再试。";
+    return "Gemini 当前强推理模型高峰繁忙 (503)，已逐级重试备用模型仍繁忙，请稍后点「换一批」再试。";
   }
   if (statusCode === 429) {
-    return "Gemini 请求过于频繁或配额达上限 (429)，请稍等片刻再点「换一批」。";
+    return "Gemini 当前账户配额或频率达上限 (429)，请在顶栏切换至 4 Hydrogen / 3 Flash，或稍后再试。";
   }
   if (statusCode === 401 || statusCode === 403) {
     return `GEMINI_API_KEY 无效或无访问权限 (${statusCode})，请检查环境变量配置。`;
   }
   if (statusCode === 404) {
-    return "所选模型当前不可用 (404)，请在顶栏切换至 Flash-Lite 重试。";
+    return "所选模型当前不可用 (404)，请在顶栏切换至 4 Hydrogen / 3 Flash 重试。";
   }
 
   let cleanMsg = "";
@@ -542,7 +799,8 @@ function formatFriendlyGeminiError(statusCode, rawBody, apiKey) {
 }
 
 /**
- * 调用选定的 Gemini 模型 (v1beta) 生成 3~4 条按概率排序的场景自适应候选下一句（或按草稿关键词扩写）
+ * 调用选定的 Gemini 4 / 3 Flash / Flash-Lite 模型（Interactions API 优先，自动降级 generateContent 与备用强模型）
+ * 生成 3~4 条按概率排序的场景自适应候选下一句（或按草稿关键词扩写）
  */
 export async function predictNextSentences({
   conversationId,
@@ -550,6 +808,7 @@ export async function predictNextSentences({
   personaPath = DEFAULT_TEMPLATE_PERSONA_PATH,
   defaultPersonaPath = DEFAULT_TEMPLATE_PERSONA_PATH,
   model = "",
+  thinkingLevel = DEFAULT_THINKING_LEVEL,
   draftHint = "",
   quickPhrases = [],
   forceRefresh = false,
@@ -580,6 +839,8 @@ export async function predictNextSentences({
   personaPrompt = stripLegacyFixedSlots(personaPrompt);
 
   const requestedModel = String(model || "").trim() || GEMINI_MODEL;
+  const normalizedThinkingLevel = normalizeThinkingLevel(thinkingLevel);
+  const budget = THINKING_BUDGETS[normalizedThinkingLevel] || THINKING_BUDGETS.medium;
   const trimmedDraft = String(draftHint || "").trim().slice(0, 240);
 
   const extracted = extractRecentDialogueTurns(transcriptPath, {
@@ -592,13 +853,12 @@ export async function predictNextSentences({
   }
 
   const summary = inspectTranscriptSummary(transcriptPath);
-  // 同时纳入 lastAssistantStepIndex 与 lastUserStepIndex，避免半轮未回复场景与上一轮缓存碰撞
   const anchorStep = Math.max(
     extracted.lastAssistantStepIndex ?? -1,
     extracted.lastUserStepIndex ?? -1,
     0
   );
-  const cacheKey = `${conversationId}:${anchorStep}:${Math.trunc(personaMtimeMs)}:${requestedModel}`;
+  const cacheKey = `${conversationId}:${anchorStep}:${Math.trunc(personaMtimeMs)}:${requestedModel}:${normalizedThinkingLevel}`;
 
   if (!forceRefresh && !trimmedDraft && predictionCache.has(cacheKey)) {
     return {
@@ -645,18 +905,28 @@ export async function predictNextSentences({
     }
   }
 
+  const thinkingFocus =
+    `<thinking_focus>\n` +
+    `输出前先快速完成三步推理（不要把推理写进 JSON）：\n` +
+    `1) 对照 <initial_goal> 和最后一轮 AI 回复，找出还没做完、没实测验证、只口头声称或留有选择悬念的具体缺口。\n` +
+    `2) 站回我的真实处境，判断此刻最可能发出的真实动作（拍板具体方案名 / 补完漏项 / 追问证据或边界 / 砍多余设计 / 核对提交）。\n` +
+    `3) 严格按我实际会敲这句的概率从高到低排出 4 条具体短句，点名本轮对象，绝不重复底部常用语。\n` +
+    `</thinking_focus>`;
+
   let taskDirective;
   if (trimmedDraft) {
     sections.push(`<draft_hint>\n${trimmedDraft}\n</draft_hint>`);
     taskDirective =
+      `${thinkingFocus}\n\n` +
       `【草稿扩写模式】：我正在输入框写了半截关键词或草稿 <draft_hint>。\n` +
       `请结合 <recent_dialogue> 上下文与我的真实口吻（参考 <user_real_style_samples>），把 <draft_hint> 扩写成 **4 条**可以直接发送的完整短句（按最贴合我原意从高到低排序，第 1 条最直给，第 2–4 条给出不同侧重点如要证据/收束范围/直接拍板）。\n` +
-      `scene 固定输出 "draft_expand"；每条 tag 用 2–6 个中文字标注角度（如"直白扩写""追问验证""收束范围"）。`;
+      `scene 固定输出 "draft_expand"；每条 tag 用 2–6 个中文字标注角度。`;
   } else {
     const refreshDirective = forceRefresh
       ? `\n（主动点击了「换一批」序号 ${Date.now() % 10000}：请换一组更犀利、切入点不同的具体短句，避免重复常规套话。）`
       : "";
     taskDirective =
+      `${thinkingFocus}\n\n` +
       `请像 Claude Code 的 Prompt Suggestion 一样，只做一件事：紧扣最后一轮对话，判断我（用户）**此刻最可能敲进输入框发给 AI 的 4 句话**，按真实发生概率从高到低排序（第 1 条必须通过测试：“我刚想敲这句！”）。\n` +
       `规则：\n` +
       `1. 先判断 scene（五选一）：answer_choice（AI 刚提了选项或提问，直接点名具体方案名，绝不说“选1/方案A”）、next_unfinished_step（<initial_goal> 或刚才请求还有未做完的步骤）、verify_or_probe（刚改完代码或给了结论，需要跑验证或追问未经证实的假设）、trim_or_redirect（方案过度设计或答偏了）、wrap_up（已验证收尾，提交或推进下一步）。\n` +
@@ -669,80 +939,45 @@ export async function predictNextSentences({
 
   const userPrompt = `${sections.join("\n\n")}\n\n${taskDirective}`;
 
-  const requestBody = {
-    systemInstruction: {
-      parts: [{ text: personaPrompt }],
-    },
-    contents: [
-      {
-        role: "user",
-        parts: [{ text: userPrompt }],
-      },
-    ],
-    generationConfig: {
-      temperature: forceRefresh ? 0.72 : 0.35,
-      maxOutputTokens: 640,
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: "OBJECT",
-        properties: {
-          scene: {
-            type: "STRING",
-            enum: SCENE_ENUM,
-          },
-          candidates: {
-            type: "ARRAY",
-            items: {
-              type: "OBJECT",
-              properties: {
-                tag: {
-                  type: "STRING",
-                },
-                text: {
-                  type: "STRING",
-                },
-              },
-              required: ["tag", "text"],
-            },
-          },
-        },
-        required: ["scene", "candidates"],
-      },
-    },
-  };
-
-  const cascade = buildModelCascade(requestedModel);
-  let usedModel = cascade[0];
+  const cascade = buildAttemptCascade(requestedModel);
+  let usedAttempt = cascade[0];
   let firstFailReason = "";
   let httpRes = null;
   let lastError = null;
 
   for (let i = 0; i < cascade.length; i++) {
-    const candidateModel = cascade[i];
+    const attempt = cascade[i];
     const hasMore = i < cascade.length - 1;
-    const attemptTimeoutMs = hasMore
-      ? PRIMARY_WITH_FALLBACK_TIMEOUT_MS
-      : UPSTREAM_REQUEST_TIMEOUT_MS;
+    const attemptTimeoutMs = hasMore ? budget.primaryMs : budget.finalMs;
 
-    const attemptBody =
-      candidateModel === "gemini-helium"
-        ? {
-            ...requestBody,
-            generationConfig: {
-              ...requestBody.generationConfig,
-              thinkingConfig: { thinkingLevel: "MINIMAL" },
-            },
-          }
-        : requestBody;
+    const reqSpec =
+      attempt.api === "interactions"
+        ? buildInteractionsRequest(attempt, {
+            personaPrompt,
+            userPrompt,
+            thinkingLevel: normalizedThinkingLevel,
+            maxOutputTokens: budget.maxOutputTokens,
+          })
+        : buildGenerateContentRequest(attempt, {
+            personaPrompt,
+            userPrompt,
+            thinkingLevel: normalizedThinkingLevel,
+            maxOutputTokens: budget.maxOutputTokens,
+            forceRefresh,
+          });
 
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${candidateModel}:generateContent`;
-    usedModel = candidateModel;
+    usedAttempt = attempt;
 
     try {
       const res = customTransport
-        ? await customTransport(endpoint, attemptBody, candidateModel)
-        : await postGeminiJson(endpoint, apiKey, attemptBody, {
+        ? await customTransport(reqSpec.endpoint, reqSpec.body, attempt.model, {
+            api: attempt.api,
+            headers: reqSpec.extraHeaders,
+            thinkingLevel: normalizedThinkingLevel,
+          })
+        : await postGeminiJson(reqSpec.endpoint, apiKey, reqSpec.body, {
             upstreamTimeoutMs: attemptTimeoutMs,
+            extraHeaders: reqSpec.extraHeaders,
           });
       httpRes = res;
       lastError = null;
@@ -751,7 +986,13 @@ export async function predictNextSentences({
         break;
       }
 
-      if (hasMore && RETRYABLE_STATUS_CODES.has(res.statusCode)) {
+      const canFallbackOn400 =
+        res.statusCode === 400 &&
+        attempt.api === "interactions" &&
+        hasMore &&
+        cascade[i + 1].api === "generateContent";
+
+      if (hasMore && (RETRYABLE_STATUS_CODES.has(res.statusCode) || canFallbackOn400)) {
         if (!firstFailReason) firstFailReason = `HTTP ${res.statusCode}`;
         continue;
       }
@@ -791,12 +1032,12 @@ export async function predictNextSentences({
   }
 
   const modelText =
-    apiJson?.candidates?.[0]?.content?.parts
-      ?.map((p) => p?.text || "")
-      .join("") || "";
+    usedAttempt.api === "interactions"
+      ? extractTextFromInteractionsResponse(apiJson)
+      : extractTextFromGenerateContentResponse(apiJson);
 
   if (!modelText) {
-    throw new Error("Gemini 未返回候选文本（可能被安全策略过滤或空响应）");
+    throw new Error("Gemini 未返回候选文本（可能思考耗尽额度或被安全策略过滤）");
   }
 
   let parsedOutput;
@@ -814,11 +1055,17 @@ export async function predictNextSentences({
         ? "draft_expand"
         : "next_unfinished_step";
 
+  const usedModel = usedAttempt.model;
   const fallbackUsed = usedModel !== requestedModel;
+  const modelMeta = getModelMeta(usedModel);
+
   const result = {
     conversationId,
     requestedModel,
     model: usedModel,
+    modelLabel: modelMeta.shortLabel || usedModel,
+    apiUsed: usedAttempt.api,
+    thinkingLevel: normalizedThinkingLevel,
     fallbackUsed,
     fallbackReason: fallbackUsed ? firstFailReason : "",
     scene,

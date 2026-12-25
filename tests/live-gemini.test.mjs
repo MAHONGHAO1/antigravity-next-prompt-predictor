@@ -44,7 +44,7 @@ test("live: 已安装插件真实读取本地 brain 并调用 Gemini 3.1 Flash-L
   assert.ok(fs.existsSync(installedServer), "请先运行 npm run install:plugin");
 
   const client = new Client(
-    { name: "npp-live-smoke", version: "0.3.0" },
+    { name: "npp-live-smoke", version: "0.4.0" },
     { capabilities: {} }
   );
   const transport = new StdioClientTransport({
@@ -91,7 +91,7 @@ test("live: 已安装插件真实读取本地 brain 并调用 Gemini 3.1 Flash-L
     assert.equal(cachedRes.structuredContent?.fromCache, true);
 
     console.log(
-      `[live] 实测通过: "${targetConv.title}" (step #${pred.basedOnStepIndex}, ${pred.turnCountUsed} 轮, requested=${pred.requestedModel || pred.model}, used=${pred.model}, fallback=${Boolean(pred.fallbackUsed)}${pred.fallbackReason ? `:${pred.fallbackReason}` : ""})`
+      `[live] 实测通过: "${targetConv.title}" (step #${pred.basedOnStepIndex}, ${pred.turnCountUsed} 轮, api=${pred.apiUsed || "generateContent"}, thinking=${pred.thinkingLevel || "medium"}, requested=${pred.requestedModel || pred.model}, used=${pred.model}, fallback=${Boolean(pred.fallbackUsed)}${pred.fallbackReason ? `:${pred.fallbackReason}` : ""})`
     );
     for (const c of pred.candidates) {
       console.log(`  - [${c.label}] ${c.text}`);

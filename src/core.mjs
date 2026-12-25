@@ -30,8 +30,10 @@ export {
 } from "./conversations.mjs";
 
 export {
+  DEFAULT_THINKING_LEVEL,
   GEMINI_MODEL,
   MODEL_OPTIONS,
+  THINKING_LEVEL_OPTIONS,
   normalizeCandidates,
   predictNextSentences,
   redactSecrets,

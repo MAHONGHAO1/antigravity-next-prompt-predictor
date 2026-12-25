@@ -65,14 +65,14 @@
       flex-shrink: 0;
     }
 
-    .select-row {
+    .select-row, .model-row {
       display: flex;
       gap: 5px;
       align-items: center;
     }
 
     select {
-      height: 29px;
+      height: 28px;
       padding: 0 6px;
       border-radius: 6px;
       border: 1px solid var(--border-primary);
@@ -89,8 +89,16 @@
     }
 
     #model-select {
-      width: 108px;
+      flex: 1;
+      min-width: 0;
+      height: 26px;
+      font-size: 11.5px;
+    }
+
+    #thinking-select {
+      width: 96px;
       flex-shrink: 0;
+      height: 26px;
       font-size: 11.5px;
     }
 
@@ -562,10 +570,15 @@
         <select id="session-select" aria-label="选择或绑定主对话">
           <option value="__pending__">正在绑定当前主对话…</option>
         </select>
-        <select id="model-select" aria-label="选择预测模型" title="切换预测模型（自动保存）">
-          <option value="gemini-3.1-flash-lite-preview">Flash-Lite 3.1</option>
-        </select>
         <button id="btn-refresh" class="icon-btn" type="button" title="换一批候选下一句；在输入框先打字可按草稿扩写">换一批</button>
+      </div>
+      <div class="model-row">
+        <select id="model-select" aria-label="选择预测模型" title="切换预测模型（自动保存）">
+          <option value="gemini-4-hydrogen">Gemini 4 Hydrogen · 强推理</option>
+        </select>
+        <select id="thinking-select" aria-label="选择思考深度" title="思考深度（对 Gemini 4 / 3 Flash 生效）">
+          <option value="medium">思考: 中</option>
+        </select>
       </div>
       <div class="status-row">
         <div class="status-left">

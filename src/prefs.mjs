@@ -4,7 +4,12 @@ import {
   DEFAULT_PLUGIN_DATA_PERSONA_PATH,
   PROJECT_ROOT,
 } from "./persona.mjs";
-import { GEMINI_MODEL, MODEL_OPTIONS } from "./gemini.mjs";
+import {
+  DEFAULT_THINKING_LEVEL,
+  GEMINI_MODEL,
+  MODEL_OPTIONS,
+  THINKING_LEVEL_OPTIONS,
+} from "./gemini.mjs";
 
 export const DEFAULT_QUICK_PHRASES = [
   { label: "继续", text: "继续" },
@@ -36,11 +41,11 @@ export const DEFAULT_UI_PREFS_PATH = path.join(
 );
 
 const VALID_MODEL_IDS = new Set(MODEL_OPTIONS.map((m) => m.id));
+const VALID_THINKING_IDS = new Set(THINKING_LEVEL_OPTIONS.map((t) => t.id));
 const MODEL_ID_RE = /^[a-z0-9][a-z0-9._-]{1,64}$/i;
 
 /**
  * 解析持久化偏好文件路径（${PLUGIN_DATA}/ui_prefs.json）
- * 优先级：环境变量 PREDICTOR_PREFS_PATH > CLI --prefs > 与 personaPath 同目录（非仓库内默认模板）> DEFAULT_UI_PREFS_PATH
  */
 export function resolvePrefsPath({ prefsArg = "", personaPath = "" } = {}) {
   const envOverride = (process.env.PREDICTOR_PREFS_PATH || "").trim();
@@ -99,9 +104,18 @@ function normalizeModelId(rawModel) {
   return GEMINI_MODEL;
 }
 
+function normalizeThinkingLevel(rawLevel) {
+  const s = String(rawLevel ?? "")
+    .trim()
+    .toLowerCase();
+  if (VALID_THINKING_IDS.has(s)) return s;
+  return DEFAULT_THINKING_LEVEL;
+}
+
 export function loadUiPrefs(prefsPath = DEFAULT_UI_PREFS_PATH) {
   const defaults = {
     model: GEMINI_MODEL,
+    thinkingLevel: DEFAULT_THINKING_LEVEL,
     quickPhrases: DEFAULT_QUICK_PHRASES.map((p) => ({ ...p })),
   };
 
@@ -115,8 +129,22 @@ export function loadUiPrefs(prefsPath = DEFAULT_UI_PREFS_PATH) {
     if (!parsed || typeof parsed !== "object") {
       return defaults;
     }
+
+    const hasExplicitThinking =
+      typeof parsed.thinkingLevel === "string" && parsed.thinkingLevel.trim().length > 0;
+    let model = normalizeModelId(parsed.model);
+
+    // 一次性平滑升级：旧版 v0.3.x 无 thinkingLevel 字段，若曾停留在极速/受限默认模型则自动切到强推理 gemini-4-hydrogen
+    if (
+      !hasExplicitThinking &&
+      (model === "gemini-3.1-flash-lite-preview" || model === "gemini-helium")
+    ) {
+      model = GEMINI_MODEL;
+    }
+
     return {
-      model: normalizeModelId(parsed.model),
+      model,
+      thinkingLevel: normalizeThinkingLevel(parsed.thinkingLevel),
       quickPhrases: normalizeQuickPhrases(parsed.quickPhrases),
     };
   } catch {
@@ -131,6 +159,12 @@ export function saveUiPrefs(prefsPath = DEFAULT_UI_PREFS_PATH, partial = {}) {
       partial && typeof partial.model === "string" && partial.model.trim()
         ? normalizeModelId(partial.model)
         : current.model,
+    thinkingLevel:
+      partial &&
+      typeof partial.thinkingLevel === "string" &&
+      partial.thinkingLevel.trim()
+        ? normalizeThinkingLevel(partial.thinkingLevel)
+        : current.thinkingLevel,
     quickPhrases:
       partial && Array.isArray(partial.quickPhrases)
         ? normalizeQuickPhrases(partial.quickPhrases)

@@ -9,9 +9,11 @@ import { pathToFileURL } from "node:url";
 import {
   DEFAULT_QUICK_PHRASES,
   DEFAULT_TEMPLATE_PERSONA_PATH,
+  DEFAULT_THINKING_LEVEL,
   GEMINI_MODEL,
   MODEL_OPTIONS,
   PROJECT_ROOT,
+  THINKING_LEVEL_OPTIONS,
   getTranscriptPath,
   inspectTranscriptSummary,
   listTopLevelConversations,
@@ -99,8 +101,11 @@ async function buildFixturePollState(
     hasApiKey: true,
     model: GEMINI_MODEL,
     modelOptions: MODEL_OPTIONS,
+    thinkingLevel: DEFAULT_THINKING_LEVEL,
+    thinkingLevelOptions: THINKING_LEVEL_OPTIONS,
     prefs: {
       model: GEMINI_MODEL,
+      thinkingLevel: DEFAULT_THINKING_LEVEL,
       quickPhrases: DEFAULT_QUICK_PHRASES.map((p) => ({ ...p })),
     },
     personaPath: DEFAULT_TEMPLATE_PERSONA_PATH,
@@ -290,6 +295,7 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
   const brainDir = createFixtureBrainDir();
   const mockPrefs = {
     model: GEMINI_MODEL,
+    thinkingLevel: DEFAULT_THINKING_LEVEL,
     quickPhrases: DEFAULT_QUICK_PHRASES.map((p) => ({ ...p })),
   };
   const initState = await buildFixturePollState(brainDir);
@@ -329,6 +335,9 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
           } else if (name === "app_save_prefs") {
             if (typeof args?.model === "string" && args.model.trim()) {
               mockPrefs.model = args.model.trim();
+            }
+            if (typeof args?.thinkingLevel === "string" && args.thinkingLevel.trim()) {
+              mockPrefs.thinkingLevel = args.thinkingLevel.trim();
             }
             if (Array.isArray(args?.quickPhrases) && args.quickPhrases.length > 0) {
               mockPrefs.quickPhrases = args.quickPhrases;
@@ -615,18 +624,43 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
     // 顶栏模型切换 -> 调 app_save_prefs 并用新模型重新预测
     await evalIframe(`(() => {
       const ms = document.getElementById("model-select");
-      ms.value = "gemini-helium";
+      ms.value = "gemini-3-flash-preview";
       ms.dispatchEvent(new Event("change", { bubbles: true }));
     })()`);
     let modelSaveCall = null;
     for (let i = 0; i < 30; i++) {
       modelSaveCall = await evalHost(
-        "window.__e2e.toolCalls.find(c => c.name === 'app_save_prefs' && c.args?.model === 'gemini-helium') || null"
+        "window.__e2e.toolCalls.find(c => c.name === 'app_save_prefs' && c.args?.model === 'gemini-3-flash-preview') || null"
       );
       if (modelSaveCall) break;
       await wait(100);
     }
     assert.ok(modelSaveCall, "切换模型应持久化调用 app_save_prefs");
+
+    // 思考深度切换 -> 调 app_save_prefs({ thinkingLevel: "high" }) 并传给 app_predict_next
+    await evalIframe(`(() => {
+      const ts = document.getElementById("thinking-select");
+      ts.value = "high";
+      ts.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    let thinkingSaveCall = null;
+    for (let i = 0; i < 30; i++) {
+      thinkingSaveCall = await evalHost(
+        "window.__e2e.toolCalls.find(c => c.name === 'app_save_prefs' && c.args?.thinkingLevel === 'high') || null"
+      );
+      if (thinkingSaveCall) break;
+      await wait(100);
+    }
+    assert.ok(thinkingSaveCall, "切换思考深度应持久化调用 app_save_prefs");
+    let thinkingPredictCall = null;
+    for (let i = 0; i < 30; i++) {
+      thinkingPredictCall = await evalHost(
+        "window.__e2e.toolCalls.find(c => c.name === 'app_predict_next' && c.args?.thinkingLevel === 'high') || null"
+      );
+      if (thinkingPredictCall) break;
+      await wait(100);
+    }
+    assert.ok(thinkingPredictCall, "切换思考深度应透传给 app_predict_next");
 
     // 内联自定义常用语验证
     await evalIframe(`(() => {
