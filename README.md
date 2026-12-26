@@ -3,9 +3,9 @@
 [![Tests](https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/actions/workflows/tests.yml/badge.svg)](https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
-> An `aux_pane` **MCP App** plugin for Google Antigravity (`v0.4.2`) that predicts **3–4 ranked, prompt-engineering-expert next instructions** (`≤60` ZH chars / `≤35` EN words) using **Gemini 4 / Interactions API** with **configurable thinking depth**, **draft keyword expansion**, and a **6-key quick-phrase keypad** (left-click to send, right-click / Shift+click to fill).
+> An `aux_pane` **MCP App** plugin for Google Antigravity (`v0.4.3`) that predicts **3–4 ranked, prompt-engineering-expert next instructions** (`≤60` ZH chars / `≤35` EN words) using **Gemini 4 / Interactions API** with **configurable thinking depth**, **draft keyword expansion**, and a **6-key quick-phrase keypad** (left-click to send, right-click / Shift+click to fill). ([变更记录 / Changelog](CHANGELOG.md))
 >
-> 为 Google Antigravity 打造的右侧边栏 **MCP App** 下一句预测插件（`v0.4.2`）：默认接入 **Gemini 4 Hydrogen** 与 **Interactions API**（支持 **极简 / 低 / 中 / 高** 四档思考深度与 7 个模型切换、强模型优先自动降级），按**提示词工程专家**风格输出 **3–4 条高杠杆指令**（中文 `18–55` 字、硬上限 `60` 字；英文 `10–32` 词、硬上限 `35` 词）、草稿关键词扩写与底部 **6 键常用语键盘（左键直发 / 右键或 Shift+点击填入）**。
+> 为 Google Antigravity 打造的右侧边栏 **MCP App** 下一句预测插件（`v0.4.3`）：默认接入 **Gemini 4 Hydrogen** 与 **Interactions API**（支持 **极简 / 低 / 中 / 高** 四档思考深度与 7 个模型切换、强模型优先自动降级），按**提示词工程专家**风格输出 **3–4 条高杠杆指令**（中文 `18–55` 字、硬上限 `60` 字；英文 `10–32` 词、硬上限 `35` 词）、草稿关键词扩写与底部 **6 键常用语键盘（左键直发 / 右键或 Shift+点击填入）**。
 
 ---
 
