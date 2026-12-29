@@ -6,9 +6,9 @@ import {
 } from "./persona.mjs";
 import {
   DEFAULT_THINKING_LEVEL,
-  GEMINI_MODEL,
   MODEL_OPTIONS,
   THINKING_LEVEL_OPTIONS,
+  getDefaultModel,
 } from "./gemini.mjs";
 
 export const DEFAULT_QUICK_PHRASES = [
@@ -74,7 +74,7 @@ export const DEFAULT_UI_PREFS_PATH = path.join(
 
 const VALID_MODEL_IDS = new Set(MODEL_OPTIONS.map((m) => m.id));
 const VALID_THINKING_IDS = new Set(THINKING_LEVEL_OPTIONS.map((t) => t.id));
-const MODEL_ID_RE = /^[a-z0-9][a-z0-9._-]{1,64}$/i;
+const MODEL_ID_RE = /^[a-z0-9][a-z0-9._/:@-]{1,96}$/i;
 
 /**
  * 解析持久化偏好文件路径（${PLUGIN_DATA}/ui_prefs.json）
@@ -129,11 +129,12 @@ export function normalizeQuickPhrases(list) {
 }
 
 function normalizeModelId(rawModel) {
+  const defaultModel = getDefaultModel();
   const s = String(rawModel ?? "").trim();
-  if (!s) return GEMINI_MODEL;
+  if (!s) return defaultModel;
   if (VALID_MODEL_IDS.has(s)) return s;
   if (MODEL_ID_RE.test(s)) return s;
-  return GEMINI_MODEL;
+  return defaultModel;
 }
 
 function normalizeThinkingLevel(rawLevel) {
@@ -145,8 +146,9 @@ function normalizeThinkingLevel(rawLevel) {
 }
 
 export function loadUiPrefs(prefsPath = DEFAULT_UI_PREFS_PATH) {
+  const defaultModel = getDefaultModel();
   const defaults = {
-    model: GEMINI_MODEL,
+    model: defaultModel,
     thinkingLevel: DEFAULT_THINKING_LEVEL,
     quickPhrases: DEFAULT_QUICK_PHRASES.map((p) => ({ ...p })),
   };
@@ -166,12 +168,12 @@ export function loadUiPrefs(prefsPath = DEFAULT_UI_PREFS_PATH) {
       typeof parsed.thinkingLevel === "string" && parsed.thinkingLevel.trim().length > 0;
     let model = normalizeModelId(parsed.model);
 
-    // 一次性平滑升级：旧版 v0.3.x 无 thinkingLevel 字段，若曾停留在极速/受限默认模型则自动切到强推理 gemini-4-hydrogen
+    // 一次性平滑升级：旧版 v0.3.x 无 thinkingLevel 字段，若曾停留在极速/受限默认模型则自动切到当前默认模型
     if (
       !hasExplicitThinking &&
       (model === "gemini-3.1-flash-lite-preview" || model === "gemini-helium")
     ) {
-      model = GEMINI_MODEL;
+      model = defaultModel;
     }
 
     const quickPhrases = isUntouchedLegacyV03QuickPhrases(parsed.quickPhrases)

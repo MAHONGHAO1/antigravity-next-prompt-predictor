@@ -7,6 +7,9 @@ import {
 const POLL_INTERVAL_MS = 2500;
 
 const FALLBACK_MODEL_OPTIONS = [
+  { id: "deepseek-flash", label: "DeepSeek Flash · 极速推荐", shortLabel: "DeepSeek Flash" },
+  { id: "deepseek-chat", label: "DeepSeek Chat · 通用对话", shortLabel: "DeepSeek Chat" },
+  { id: "deepseek-reasoner", label: "DeepSeek Reasoner · 深度推理", shortLabel: "DeepSeek Reasoner" },
   { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen · 强推理", shortLabel: "4 Hydrogen" },
   { id: "gemini-3-flash-preview", label: "Gemini 3 Flash · 稳快推理", shortLabel: "3 Flash" },
   { id: "gemini-helium", label: "Gemini Helium · 均衡日常", shortLabel: "Helium" },

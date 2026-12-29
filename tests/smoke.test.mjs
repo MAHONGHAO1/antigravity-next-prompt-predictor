@@ -776,3 +776,114 @@ test("5. 开源净室扫描：零本机用户名、绝对用户路径、内部�
 
   assert.deepEqual(hits, [], `净室扫描检出本机/个人残留:\n${hits.join("\n")}`);
 });
+
+test("6. DeepSeek 自定义 Provider（deepseek-flash、mcp_config env、端点归一化、400 降级与密钥脱敏）", async () => {
+  const brainDir = createFixtureBrainDir();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "npp-ds-data-"));
+  const userPersonaPath = path.join(dataDir, "persona_prompt.md");
+  const prefsPath = path.join(dataDir, "ui_prefs.json");
+  const templatePath = path.join(PROJECT_ROOT, "config", "persona_prompt.md");
+
+  const prevProvider = process.env.PREDICTOR_PROVIDER;
+  const prevBaseUrl = process.env.DEEPSEEK_BASE_URL;
+  const prevModel = process.env.DEEPSEEK_MODEL;
+  const prevKey = process.env.DEEPSEEK_API_KEY;
+
+  try {
+    process.env.PREDICTOR_PROVIDER = "deepseek";
+    process.env.DEEPSEEK_BASE_URL = "https://api.deepseek.com/";
+    process.env.DEEPSEEK_MODEL = "deepseek-flash";
+    process.env.DEEPSEEK_API_KEY = "sk-test-deepseek-secret-1234567890";
+
+    const prefs = loadUiPrefs(prefsPath);
+    assert.equal(prefs.model, "deepseek-flash", "DeepSeek 模式下默认模型应为 deepseek-flash");
+
+    // 1) 400 response_format 降级重试 + Markdown 代码块包裹 JSON 解析
+    const seen = [];
+    const res = await predictNextSentences({
+      conversationId: FIXTURE_IDS.mainReady,
+      brainDir,
+      personaPath: userPersonaPath,
+      defaultPersonaPath: templatePath,
+      model: "deepseek-flash",
+      forceRefresh: true,
+      customTransport: async (endpoint, body, usedModel, meta) => {
+        seen.push({ endpoint, body, usedModel, meta });
+        if (seen.length === 1) {
+          assert.deepEqual(body.response_format, { type: "json_object" });
+          return {
+            statusCode: 400,
+            body: JSON.stringify({ error: { message: "response_format unsupported" } }),
+          };
+        }
+        assert.equal(body.response_format, undefined);
+        return {
+          statusCode: 200,
+          body: JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content:
+                    "```json\n" +
+                    JSON.stringify({
+                      scene: "verify_or_probe",
+                      candidates: [
+                        { tag: "跑验证", text: "直接跑一遍离线单测，把真实输出贴出来确认没有回归。" },
+                        { tag: "查边界", text: "如果接口返回 401 或超时，错误提示会不会泄露 API Key？" },
+                        { tag: "收尾", text: "没问题就把插件安装到本机目录并告诉我怎么填密钥。" },
+                      ],
+                    }) +
+                    "\n```",
+                },
+              },
+            ],
+          }),
+        };
+      },
+    });
+
+    assert.equal(seen.length, 2, "400 时应自动去掉 response_format 重试一次");
+    assert.equal(seen[0].endpoint, "https://api.deepseek.com/chat/completions");
+    assert.equal(seen[0].usedModel, "deepseek-flash");
+    assert.equal(seen[0].meta.provider, "deepseek");
+    assert.equal(res.provider, "deepseek");
+    assert.equal(res.apiUsed, "openai_chat");
+    assert.equal(res.model, "deepseek-flash");
+    assert.equal(res.candidates.length, 3);
+
+    // 2) 负向用例：401 报错友好且不泄露 sk- 密钥
+    await assert.rejects(
+      () =>
+        predictNextSentences({
+          conversationId: FIXTURE_IDS.mainReady,
+          brainDir,
+          personaPath: userPersonaPath,
+          defaultPersonaPath: templatePath,
+          model: "deepseek-flash",
+          forceRefresh: true,
+          customTransport: async () => ({
+            statusCode: 401,
+            body: `{"error":{"message":"invalid key sk-test-deepseek-secret-1234567890"}}`,
+          }),
+        }),
+      (err) =>
+        err.message.includes("DEEPSEEK_API_KEY") &&
+        !err.message.includes("sk-test-deepseek-secret-1234567890")
+    );
+
+    // 3) 密钥脱敏应覆盖 sk-... 格式
+    const redacted = redactSecrets("Authorization: Bearer sk-abcdef1234567890123456");
+    assert.ok(!redacted.includes("sk-abcdef1234567890123456"));
+  } finally {
+    if (prevProvider === undefined) delete process.env.PREDICTOR_PROVIDER;
+    else process.env.PREDICTOR_PROVIDER = prevProvider;
+    if (prevBaseUrl === undefined) delete process.env.DEEPSEEK_BASE_URL;
+    else process.env.DEEPSEEK_BASE_URL = prevBaseUrl;
+    if (prevModel === undefined) delete process.env.DEEPSEEK_MODEL;
+    else process.env.DEEPSEEK_MODEL = prevModel;
+    if (prevKey === undefined) delete process.env.DEEPSEEK_API_KEY;
+    else process.env.DEEPSEEK_API_KEY = prevKey;
+    fs.rmSync(brainDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

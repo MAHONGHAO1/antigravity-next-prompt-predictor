@@ -12,19 +12,21 @@ import {
 import {
   DEFAULT_BRAIN_DIR,
   DEFAULT_TEMPLATE_PERSONA_PATH,
-  MODEL_OPTIONS,
   PROJECT_ROOT,
   THINKING_LEVEL_OPTIONS,
   ensurePersonaFile,
+  getModelOptions,
   getTranscriptPath,
   inspectTranscriptSummary,
   listTopLevelConversations,
   loadUiPrefs,
   predictNextSentences,
   redactSecrets,
+  resolveDeepSeekApiKey,
   resolveGeminiApiKey,
   resolvePersonaPaths,
   resolvePrefsPath,
+  resolveProviderConfig,
   saveUiPrefs,
 } from "./core.mjs";
 
@@ -172,6 +174,7 @@ async function buildPollState(
     config.defaultPersonaPath || DEFAULT_TEMPLATE_PERSONA_PATH
   );
   const prefs = loadUiPrefs(config.prefsPath);
+  const providerConfig = resolveProviderConfig();
 
   return {
     conversations,
@@ -186,9 +189,13 @@ async function buildPollState(
     lastCompletedPlannerStepIndex:
       activeConv?.lastCompletedPlannerStepIndex ?? null,
     turnStatus: activeConv?.turnStatus || "empty",
-    hasApiKey: Boolean(resolveGeminiApiKey()),
+    provider: providerConfig.provider,
+    hasApiKey:
+      providerConfig.provider === "deepseek"
+        ? Boolean(resolveDeepSeekApiKey())
+        : Boolean(resolveGeminiApiKey()),
     model: prefs.model,
-    modelOptions: MODEL_OPTIONS,
+    modelOptions: getModelOptions(),
     thinkingLevel: prefs.thinkingLevel,
     thinkingLevelOptions: THINKING_LEVEL_OPTIONS,
     prefs,
@@ -518,8 +525,10 @@ export function createPredictorServer(customOpts = {}) {
       throw new Error(`未知工具调用: ${toolName}`);
     } catch (err) {
       const apiKey = resolveGeminiApiKey();
+      const deepSeekKey = resolveDeepSeekApiKey();
       const safeMsg = redactSecrets(err?.message || String(err), [
         apiKey,
+        deepSeekKey,
         process.env.ANTIGRAVITY_CSRF_TOKEN || "",
       ]);
       return {
@@ -546,6 +555,8 @@ if (isDirectRun) {
   server.connect(transport).catch((err) => {
     const safe = redactSecrets(err?.message || String(err), [
       process.env.GEMINI_API_KEY || "",
+      process.env.DEEPSEEK_API_KEY || "",
+      process.env.OPENAI_API_KEY || "",
       process.env.ANTIGRAVITY_CSRF_TOKEN || "",
     ]);
     process.stderr.write(`[next-prompt-predictor] fatal: ${safe}\n`);
