@@ -1,6 +1,7 @@
 # Antigravity Next Prompt Predictor (`next-prompt-predictor`)
 
 [![Tests](https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/actions/workflows/tests.yml/badge.svg)](https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/actions/workflows/tests.yml)
+[![Release](https://img.shields.io/github/v/release/MAHONGHAO1/antigravity-next-prompt-predictor)](https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
 > An `aux_pane` **MCP App** plugin for Google Antigravity (`v0.4.3`) that predicts **3–4 ranked, prompt-engineering-expert next instructions** (`≤60` ZH chars / `≤35` EN words) using **Gemini 4 / Interactions API** with **configurable thinking depth**, **draft keyword expansion**, and a **6-key quick-phrase keypad** (left-click to send, right-click / Shift+click to fill). ([变更记录 / Changelog](CHANGELOG.md))
@@ -53,6 +54,29 @@
 
 ## Quick Start / 安装与卸载
 
+### Option 1: Prebuilt GitHub Release (Recommended, Zero Build / 推荐：免编译预构建包)
+
+The release archive (`next-prompt-predictor-v0.4.3.zip`) bundles self-contained `bin/server.cjs` and `dist/app.html` with zero `node_modules` required — no `git clone`, `npm install`, or build step needed.
+
+**Windows PowerShell:**
+```powershell
+$zip = "$env:TEMP\next-prompt-predictor-v0.4.3.zip"
+Invoke-WebRequest "https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/releases/download/v0.4.3/next-prompt-predictor-v0.4.3.zip" -OutFile $zip
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.gemini\config\plugins" | Out-Null
+Expand-Archive $zip "$env:USERPROFILE\.gemini\config\plugins" -Force
+```
+
+**macOS / Linux:**
+```bash
+curl -fL https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/releases/download/v0.4.3/next-prompt-predictor-v0.4.3.zip -o /tmp/next-prompt-predictor-v0.4.3.zip
+mkdir -p ~/.gemini/config/plugins
+unzip -oq /tmp/next-prompt-predictor-v0.4.3.zip -d ~/.gemini/config/plugins
+```
+
+Restart Antigravity (or refresh MCP servers), open any conversation, click **`+`** in the right auxiliary pane, and pick **「下一句预测」**.
+
+### Option 2: Install from Source / 从源码编译安装
+
 ```bash
 git clone https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor.git
 cd antigravity-next-prompt-predictor
@@ -61,9 +85,9 @@ npm run build
 npm run install:plugin
 ```
 
-Then open any conversation in Antigravity, click **`+`** in the right auxiliary pane, and pick **「下一句预测」**.
-
 ### Uninstall / 卸载
+
+If installed from Release, remove `~/.gemini/config/plugins/next-prompt-predictor` (optionally also `~/.gemini/antigravity/plugin_data/next-prompt-predictor` to clear custom persona & keypad prefs). If installed from source:
 
 ```bash
 npm run uninstall:plugin
@@ -101,6 +125,13 @@ npm test
 # Optional live smoke test against local brain/ and GEMINI_API_KEY:
 npm run test:live
 ```
+
+---
+
+## Compatibility & Host Boundary / 宿主兼容边界说明
+
+- **Local transcript integration / 本地轨迹只读适配**：Google Antigravity currently does not expose a public plugin API for reading recent conversation turns. To provide zero-copy context prediction without polling or cloud sync, this plugin reads Antigravity's local JSONL trajectory (`~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl`, filtering `step_index > 0` `/btw` branches and `SYSTEM_MESSAGE` subagent records) **strictly read-only** and queries the local loopback `ConversationService`.
+- **Host upgrade risk & graceful degradation / 宿主升级兼容与降级保障**：If a future Antigravity desktop update changes its local log schema or loopback RPC contract, automatic turn prediction may require a plugin update. Even if transcript parsing or a preview Gemini model name changes, the plugin degrades cleanly: Gemini requests cascade through fallback models on `404`/`429`/`503`, while **draft keyword expansion** and the **6-key quick-phrase keypad** remain independently usable.
 
 ---
 
