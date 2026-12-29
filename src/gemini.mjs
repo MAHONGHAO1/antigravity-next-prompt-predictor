@@ -38,22 +38,6 @@ export const DEEPSEEK_MODEL_OPTIONS = [
     provider: "deepseek",
     supportsThinking: false,
   },
-  {
-    id: "deepseek-chat",
-    label: "DeepSeek Chat · 通用对话",
-    shortLabel: "DeepSeek Chat",
-    api: "openai_chat",
-    provider: "deepseek",
-    supportsThinking: false,
-  },
-  {
-    id: "deepseek-reasoner",
-    label: "DeepSeek Reasoner · 深度推理",
-    shortLabel: "DeepSeek Reasoner",
-    api: "openai_chat",
-    provider: "deepseek",
-    supportsThinking: true,
-  },
 ];
 
 export const MODEL_OPTIONS = [
