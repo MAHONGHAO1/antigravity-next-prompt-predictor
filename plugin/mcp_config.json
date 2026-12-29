@@ -7,7 +7,13 @@
         "--app-html=${PLUGIN_ROOT}/dist/app.html",
         "--persona=${PLUGIN_DATA}/persona_prompt.md",
         "--default-persona=${PLUGIN_ROOT}/config/persona_prompt.md"
-      ]
+      ],
+      "env": {
+        "PREDICTOR_PROVIDER": "deepseek",
+        "DEEPSEEK_BASE_URL": "https://api.deepseek.com",
+        "DEEPSEEK_API_KEY": "",
+        "DEEPSEEK_MODEL": "deepseek-flash"
+      }
     }
   }
 }

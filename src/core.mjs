@@ -30,15 +30,25 @@ export {
 } from "./conversations.mjs";
 
 export {
+  DEEPSEEK_DEFAULT_BASE_URL,
+  DEEPSEEK_DEFAULT_MODEL,
+  DEEPSEEK_MODEL_OPTIONS,
   DEFAULT_THINKING_LEVEL,
   GEMINI_MODEL,
   MODEL_OPTIONS,
   THINKING_LEVEL_OPTIONS,
+  buildOpenAiChatEndpoint,
+  getDefaultModel,
+  getModelOptions,
   normalizeCandidates,
   predictNextSentences,
   redactSecrets,
+  resolveDeepSeekApiKey,
+  resolveDeepSeekBaseUrl,
+  resolveDeepSeekModel,
   resolveGeminiApiKey,
   resolveOutboundProxyUrl,
+  resolveProviderConfig,
 } from "./gemini.mjs";
 
 export {

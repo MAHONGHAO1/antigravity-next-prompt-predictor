@@ -123,11 +123,38 @@ if (!fs.existsSync(distHtml) || !fs.existsSync(distServer)) {
   throw new Error("缺少 dist/app.html 或 dist/server.cjs，请先运行 npm run build");
 }
 
+function installMcpConfigPreservingEnv(src, dest) {
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  const incoming = JSON.parse(fs.readFileSync(src, "utf8"));
+  if (fs.existsSync(dest)) {
+    try {
+      const existing = JSON.parse(fs.readFileSync(dest, "utf8"));
+      const existingEnv = existing?.mcpServers?.app?.env;
+      const incomingEnv = incoming?.mcpServers?.app?.env;
+      if (
+        existingEnv &&
+        typeof existingEnv === "object" &&
+        incomingEnv &&
+        typeof incomingEnv === "object"
+      ) {
+        for (const [k, v] of Object.entries(existingEnv)) {
+          if (typeof v === "string" && v.trim()) {
+            incomingEnv[k] = v;
+          }
+        }
+      }
+    } catch {
+      // 现有配置解析失败时直接写入新模板
+    }
+  }
+  fs.writeFileSync(dest, `${JSON.stringify(incoming, null, 2)}\n`, "utf8");
+}
+
 copyFileEnsureDir(
   path.join(projectRoot, "plugin", "plugin.json"),
   path.join(targetPluginDir, "plugin.json")
 );
-copyFileEnsureDir(
+installMcpConfigPreservingEnv(
   path.join(projectRoot, "plugin", "mcp_config.json"),
   path.join(targetPluginDir, "mcp_config.json")
 );

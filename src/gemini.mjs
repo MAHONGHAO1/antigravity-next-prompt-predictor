@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
@@ -17,6 +18,8 @@ import {
 } from "./transcript.mjs";
 
 export const GEMINI_MODEL = "gemini-4-hydrogen";
+export const DEEPSEEK_DEFAULT_MODEL = "deepseek-flash";
+export const DEEPSEEK_DEFAULT_BASE_URL = "https://api.deepseek.com";
 export const DEFAULT_THINKING_LEVEL = "medium";
 
 export const THINKING_LEVEL_OPTIONS = [
@@ -26,12 +29,25 @@ export const THINKING_LEVEL_OPTIONS = [
   { id: "high", label: "思考: 高" },
 ];
 
+export const DEEPSEEK_MODEL_OPTIONS = [
+  {
+    id: "deepseek-flash",
+    label: "DeepSeek Flash · 极速推荐",
+    shortLabel: "DeepSeek Flash",
+    api: "openai_chat",
+    provider: "deepseek",
+    supportsThinking: false,
+  },
+];
+
 export const MODEL_OPTIONS = [
+  ...DEEPSEEK_MODEL_OPTIONS,
   {
     id: "gemini-4-hydrogen",
     label: "Gemini 4 Hydrogen · 强推理",
     shortLabel: "4 Hydrogen",
     api: "interactions",
+    provider: "gemini",
     supportsThinking: true,
   },
   {
@@ -39,6 +55,7 @@ export const MODEL_OPTIONS = [
     label: "Gemini 3 Flash · 稳快推理",
     shortLabel: "3 Flash",
     api: "generateContent",
+    provider: "gemini",
     supportsThinking: true,
   },
   {
@@ -46,6 +63,7 @@ export const MODEL_OPTIONS = [
     label: "Gemini Helium · 均衡日常",
     shortLabel: "Helium",
     api: "interactions",
+    provider: "gemini",
     supportsThinking: true,
   },
   {
@@ -53,6 +71,7 @@ export const MODEL_OPTIONS = [
     label: "Gemini 4 Neon · 旗舰快思考",
     shortLabel: "4 Neon",
     api: "interactions",
+    provider: "gemini",
     supportsThinking: true,
   },
   {
@@ -60,6 +79,7 @@ export const MODEL_OPTIONS = [
     label: "Gemini 4 Carbon · 顶级深思考",
     shortLabel: "4 Carbon",
     api: "interactions",
+    provider: "gemini",
     supportsThinking: true,
   },
   {
@@ -67,6 +87,7 @@ export const MODEL_OPTIONS = [
     label: "Flash-Lite 3.5 · 轻量快速",
     shortLabel: "Flash-Lite 3.5",
     api: "generateContent",
+    provider: "gemini",
     supportsThinking: false,
   },
   {
@@ -74,6 +95,7 @@ export const MODEL_OPTIONS = [
     label: "Flash-Lite 3.1 · 极速兜底",
     shortLabel: "Flash-Lite 3.1",
     api: "generateContent",
+    provider: "gemini",
     supportsThinking: false,
   },
 ];
@@ -130,7 +152,174 @@ const predictionCache = new Map();
 const MAX_CACHE_ENTRIES = 32;
 
 let cachedUserApiKey = { checkedAt: 0, key: "" };
+let cachedDeepSeekApiKey = { checkedAt: 0, key: "" };
 let cachedWinProxy = { checkedAt: 0, proxyUrl: null };
+
+function isPlaceholderApiKey(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return true;
+  if (/^(?:sk-your-|your[_-]?api[_-]?key|<.+>|\$\{.+\}|changeme|placeholder)/i.test(s)) {
+    return true;
+  }
+  return false;
+}
+
+export function resolveDeepSeekBaseUrl() {
+  const raw = (
+    process.env.DEEPSEEK_BASE_URL ||
+    process.env.OPENAI_BASE_URL ||
+    ""
+  ).trim();
+  return raw || DEEPSEEK_DEFAULT_BASE_URL;
+}
+
+export function resolveDeepSeekModel() {
+  const raw = (
+    process.env.DEEPSEEK_MODEL ||
+    process.env.OPENAI_MODEL ||
+    ""
+  ).trim();
+  return raw || DEEPSEEK_DEFAULT_MODEL;
+}
+
+/**
+ * 从进程环境变量（含 mcp_config.json env）读取 DEEPSEEK_API_KEY；Windows 下带 30s TTL 只读查询 HKCU\Environment
+ */
+export function resolveDeepSeekApiKey() {
+  const direct = (
+    process.env.DEEPSEEK_API_KEY ||
+    process.env.OPENAI_API_KEY ||
+    ""
+  ).trim();
+  if (direct && !isPlaceholderApiKey(direct)) return direct;
+
+  const now = Date.now();
+  if (now - cachedDeepSeekApiKey.checkedAt < API_KEY_CACHE_TTL_MS) {
+    return cachedDeepSeekApiKey.key;
+  }
+
+  let found = "";
+  if (process.platform === "win32") {
+    try {
+      const stdout = execFileSync(
+        "reg.exe",
+        ["query", "HKCU\\Environment", "/v", "DEEPSEEK_API_KEY"],
+        {
+          encoding: "utf8",
+          windowsHide: true,
+          timeout: 2500,
+          stdio: ["ignore", "pipe", "ignore"],
+        }
+      );
+      const match = stdout.match(/DEEPSEEK_API_KEY\s+REG_(?:EXPAND_)?SZ\s+(.+)/i);
+      if (match && match[1] && !isPlaceholderApiKey(match[1])) {
+        found = match[1].trim();
+      }
+    } catch {
+      found = "";
+    }
+  }
+  cachedDeepSeekApiKey = { checkedAt: now, key: found };
+  return found;
+}
+
+export function resolveProviderConfig() {
+  const explicit = String(process.env.PREDICTOR_PROVIDER || "")
+    .trim()
+    .toLowerCase();
+  const hasDeepSeekHint = Boolean(
+    resolveDeepSeekApiKey() ||
+      (process.env.DEEPSEEK_BASE_URL || "").trim() ||
+      (process.env.DEEPSEEK_MODEL || "").trim()
+  );
+
+  let provider = "gemini";
+  if (explicit === "deepseek" || explicit === "openai" || explicit === "openai-compatible") {
+    provider = "deepseek";
+  } else if (explicit === "gemini") {
+    provider = "gemini";
+  } else if (hasDeepSeekHint) {
+    provider = "deepseek";
+  }
+
+  return {
+    provider,
+    baseUrl: resolveDeepSeekBaseUrl(),
+    defaultModel:
+      provider === "deepseek" ? resolveDeepSeekModel() : GEMINI_MODEL,
+  };
+}
+
+export function getDefaultModel() {
+  return resolveProviderConfig().defaultModel;
+}
+
+export function getModelOptions() {
+  const { provider, defaultModel } = resolveProviderConfig();
+  const list = [];
+  const seen = new Set();
+
+  if (provider === "deepseek") {
+    const customModel = defaultModel;
+    if (customModel && !DEEPSEEK_MODEL_OPTIONS.some((m) => m.id === customModel)) {
+      list.push({
+        id: customModel,
+        label: `DeepSeek · ${customModel}`,
+        shortLabel: customModel,
+        api: "openai_chat",
+        provider: "deepseek",
+        supportsThinking: /reasoner|r1/i.test(customModel),
+      });
+      seen.add(customModel);
+    }
+    for (const m of DEEPSEEK_MODEL_OPTIONS) {
+      if (!seen.has(m.id)) {
+        list.push(m);
+        seen.add(m.id);
+      }
+    }
+    for (const m of MODEL_OPTIONS) {
+      if (!seen.has(m.id)) {
+        list.push(m);
+        seen.add(m.id);
+      }
+    }
+    return list;
+  }
+
+  // Gemini 模式优先列出 Gemini，同时保留 DeepSeek 选项
+  for (const m of MODEL_OPTIONS) {
+    if (m.provider === "gemini" && !seen.has(m.id)) {
+      list.push(m);
+      seen.add(m.id);
+    }
+  }
+  for (const m of DEEPSEEK_MODEL_OPTIONS) {
+    if (!seen.has(m.id)) {
+      list.push(m);
+      seen.add(m.id);
+    }
+  }
+  return list;
+}
+
+export function buildOpenAiChatEndpoint(baseUrl = DEEPSEEK_DEFAULT_BASE_URL) {
+  const clean = String(baseUrl || DEEPSEEK_DEFAULT_BASE_URL)
+    .trim()
+    .replace(/\/+$/, "");
+  if (/\/chat\/completions$/i.test(clean)) {
+    return clean;
+  }
+  return `${clean}/chat/completions`;
+}
+
+function isOpenAiCompatibleModel(modelId, provider) {
+  const id = String(modelId || "").trim().toLowerCase();
+  if (!id) return provider === "deepseek";
+  if (id.startsWith("gemini-")) return false;
+  if (id.startsWith("deepseek")) return true;
+  return provider === "deepseek";
+}
 
 function normalizeThinkingLevel(raw) {
   const s = String(raw ?? "")
@@ -164,6 +353,7 @@ export function redactSecrets(input, extraSecrets = []) {
   }
   out = out.replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED_KEY]");
   out = out.replace(/AQ\.[0-9A-Za-z_.-]{16,}/g, "[REDACTED_KEY]");
+  out = out.replace(/\bsk-[0-9A-Za-z_-]{16,}/g, "[REDACTED_KEY]");
   out = out.replace(/([?&]key=)[^&\s"']+/gi, "$1[REDACTED]");
   out = out.replace(
     /(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi,
@@ -466,19 +656,53 @@ function sendHttpsDirect(targetUrl, headers, bodyStr, timeoutMs = 22_000) {
   });
 }
 
-async function postGeminiJson(
+function sendHttpDirect(targetUrl, headers, bodyStr, timeoutMs = 22_000) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: targetUrl.hostname,
+        port: Number(targetUrl.port || 80),
+        path: `${targetUrl.pathname}${targetUrl.search}`,
+        method: "POST",
+        headers: {
+          ...headers,
+          "Content-Length": Buffer.byteLength(bodyStr),
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (d) => chunks.push(d));
+        res.on("end", () => {
+          resolve({
+            statusCode: res.statusCode || 0,
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+      }
+    );
+    req.on("timeout", () => {
+      req.destroy();
+      reject(makeStagedError("Direct HTTP request timeout", "upstream_request"));
+    });
+    req.on("error", reject);
+    req.write(bodyStr);
+    req.end();
+  });
+}
+
+async function postJsonWithProxy(
   endpoint,
-  apiKey,
+  headers,
   payloadObj,
-  { upstreamTimeoutMs = 22_000, extraHeaders = {} } = {}
+  { upstreamTimeoutMs = 22_000 } = {}
 ) {
   const targetUrl = new URL(endpoint);
   const bodyStr = JSON.stringify(payloadObj);
-  const headers = {
-    "Content-Type": "application/json",
-    "x-goog-api-key": apiKey,
-    ...extraHeaders,
-  };
+
+  if (targetUrl.protocol === "http:") {
+    return await sendHttpDirect(targetUrl, headers, bodyStr, upstreamTimeoutMs);
+  }
 
   const proxyUrl = resolveOutboundProxyUrl(targetUrl.hostname);
   if (proxyUrl) {
@@ -494,6 +718,38 @@ async function postGeminiJson(
     }
   }
   return await sendHttpsDirect(targetUrl, headers, bodyStr, upstreamTimeoutMs);
+}
+
+async function postGeminiJson(
+  endpoint,
+  apiKey,
+  payloadObj,
+  { upstreamTimeoutMs = 22_000, extraHeaders = {} } = {}
+) {
+  const headers = {
+    "Content-Type": "application/json",
+    "x-goog-api-key": apiKey,
+    ...extraHeaders,
+  };
+  return await postJsonWithProxy(endpoint, headers, payloadObj, {
+    upstreamTimeoutMs,
+  });
+}
+
+async function postOpenAiJson(
+  endpoint,
+  apiKey,
+  payloadObj,
+  { upstreamTimeoutMs = 25_000, extraHeaders = {} } = {}
+) {
+  const headers = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${apiKey}`,
+    ...extraHeaders,
+  };
+  return await postJsonWithProxy(endpoint, headers, payloadObj, {
+    upstreamTimeoutMs,
+  });
 }
 
 function sanitizeCandidateLine(raw) {
@@ -767,6 +1023,75 @@ function extractTextFromGenerateContentResponse(apiJson) {
     .trim();
 }
 
+function extractTextFromOpenAiResponse(apiJson) {
+  const msg = apiJson?.choices?.[0]?.message;
+  if (!msg) return "";
+  if (typeof msg.content === "string" && msg.content.trim()) {
+    return msg.content.trim();
+  }
+  if (Array.isArray(msg.content)) {
+    return msg.content
+      .filter((p) => typeof p?.text === "string")
+      .map((p) => p.text)
+      .join("")
+      .trim();
+  }
+  return "";
+}
+
+function parseJsonModelText(rawText) {
+  let cleaned = String(rawText ?? "").trim();
+  cleaned = cleaned.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+  const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch && fenceMatch[1]) {
+    cleaned = fenceMatch[1].trim();
+  }
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const firstBrace = cleaned.indexOf("{");
+    const lastBrace = cleaned.lastIndexOf("}");
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+    }
+    throw new Error("模型输出未能解析为结构化 JSON 候选数组");
+  }
+}
+
+function formatFriendlyOpenAiError(statusCode, rawBody, apiKey, model) {
+  if (statusCode === 401 || statusCode === 403) {
+    return `DeepSeek API Key 无效或无权限 (${statusCode})，请检查插件 mcp_config.json 中的 DEEPSEEK_API_KEY。`;
+  }
+  if (statusCode === 402) {
+    return "DeepSeek 账户余额不足 (402)，请充值后再试。";
+  }
+  if (statusCode === 404) {
+    return `DeepSeek 模型「${model}」或接口地址不可用 (404)，请检查 mcp_config.json 中的 DEEPSEEK_BASE_URL 与 DEEPSEEK_MODEL。`;
+  }
+  if (statusCode === 429) {
+    return "DeepSeek 请求频率或配额超限 (429)，请稍后点「换一批」再试。";
+  }
+  if (statusCode === 503) {
+    return "DeepSeek 服务当前繁忙 (503)，请稍后点「换一批」再试。";
+  }
+
+  let cleanMsg = "";
+  try {
+    const parsed = JSON.parse(rawBody);
+    cleanMsg = String(parsed?.error?.message || parsed?.message || "")
+      .replace(/\s+/g, " ")
+      .trim();
+  } catch {
+    cleanMsg = String(rawBody || "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  cleanMsg = redactSecrets(cleanMsg, [apiKey]).slice(0, 140);
+  return cleanMsg
+    ? `DeepSeek 接口异常 (HTTP ${statusCode})：${cleanMsg}`
+    : `DeepSeek 接口异常 (HTTP ${statusCode})，请稍后点「换一批」重试。`;
+}
+
 function formatFriendlyGeminiError(statusCode, rawBody, apiKey) {
   if (statusCode === 503) {
     return "Gemini 当前强推理模型高峰繁忙 (503)，已逐级重试备用模型仍繁忙，请稍后点「换一批」再试。";
@@ -814,10 +1139,25 @@ export async function predictNextSentences({
   forceRefresh = false,
   customTransport = null,
 } = {}) {
-  const apiKey = customTransport ? "mock-key" : resolveGeminiApiKey();
+  const providerConfig = resolveProviderConfig();
+  const requestedModel =
+    String(model || "").trim() || providerConfig.defaultModel;
+  const useOpenAiCompatible = isOpenAiCompatibleModel(
+    requestedModel,
+    providerConfig.provider
+  );
+
+  const apiKey = customTransport
+    ? "mock-key"
+    : useOpenAiCompatible
+      ? resolveDeepSeekApiKey()
+      : resolveGeminiApiKey();
+
   if (!apiKey) {
     throw new Error(
-      "未检测到环境变量 GEMINI_API_KEY，请先在系统用户环境变量中配置后再试。"
+      useOpenAiCompatible
+        ? "未检测到 DEEPSEEK_API_KEY，请在插件目录 ~/.gemini/config/plugins/next-prompt-predictor/mcp_config.json 的 env 中填写 DEEPSEEK_API_KEY（或配置系统环境变量）后重启/刷新插件。"
+        : "未检测到环境变量 GEMINI_API_KEY，请先在系统用户环境变量中配置后再试。"
     );
   }
 
@@ -838,7 +1178,6 @@ export async function predictNextSentences({
   }
   personaPrompt = stripLegacyFixedSlots(personaPrompt);
 
-  const requestedModel = String(model || "").trim() || GEMINI_MODEL;
   const normalizedThinkingLevel = normalizeThinkingLevel(thinkingLevel);
   const budget = THINKING_BUDGETS[normalizedThinkingLevel] || THINKING_BUDGETS.medium;
   const trimmedDraft = String(draftHint || "").trim().slice(0, 240);
@@ -939,6 +1278,219 @@ export async function predictNextSentences({
   }
 
   const userPrompt = `${sections.join("\n\n")}\n\n${taskDirective}`;
+
+  if (useOpenAiCompatible) {
+    const endpoint = buildOpenAiChatEndpoint(providerConfig.baseUrl);
+    const jsonContract =
+      `\n\n【严格输出格式】仅输出一个合法 JSON 对象（禁止输出 Markdown 代码块或任何额外解释文字），结构必须为：\n` +
+      `{"scene":"${SCENE_ENUM.join("|")}","candidates":[{"tag":"2-6字短标签","text":"候选下一句正文"}]}\n` +
+      `其中 candidates 必须包含 3 到 4 条不重复的候选句。`;
+    const systemContent = `${personaPrompt}${jsonContract}`;
+    const isReasoner = /reasoner|r1/i.test(requestedModel);
+    const isDeepSeekModel = /^deepseek/i.test(requestedModel);
+    const openAiMaxTokensByLevel = {
+      minimal: 1024,
+      low: 4096,
+      medium: 6144,
+      high: 8192,
+    };
+    const baseMaxTokens =
+      openAiMaxTokensByLevel[normalizedThinkingLevel] || 6144;
+
+    const buildOpenAiBody = ({
+      includeResponseFormat = true,
+      disableThinking = false,
+      maxTokens = baseMaxTokens,
+    } = {}) => {
+      const payload = {
+        model: requestedModel,
+        messages: [
+          { role: "system", content: systemContent },
+          { role: "user", content: userPrompt },
+        ],
+        max_tokens: maxTokens,
+        stream: false,
+      };
+      if (!isReasoner) {
+        payload.temperature = forceRefresh ? 0.72 : 0.35;
+      }
+      if (includeResponseFormat && !isReasoner) {
+        payload.response_format = { type: "json_object" };
+      }
+      if (disableThinking && isDeepSeekModel && !isReasoner) {
+        payload.thinking = { type: "disabled" };
+      }
+      return payload;
+    };
+
+    const initialDisableThinking =
+      normalizedThinkingLevel === "minimal" && isDeepSeekModel && !isReasoner;
+    const attempts = [
+      {
+        includeResponseFormat: !isReasoner,
+        disableThinking: initialDisableThinking,
+        maxTokens: baseMaxTokens,
+      },
+    ];
+    if (initialDisableThinking) {
+      attempts.push({
+        includeResponseFormat: !isReasoner,
+        disableThinking: false,
+        maxTokens: Math.max(baseMaxTokens, 4096),
+      });
+    }
+    if (!isReasoner) {
+      attempts.push({
+        includeResponseFormat: false,
+        disableThinking: false,
+        maxTokens: Math.max(baseMaxTokens, 4096),
+      });
+    }
+
+    let httpRes = null;
+    let lastError = null;
+    let apiJson = null;
+    let modelText = "";
+    let retriedForEmptyContent = false;
+
+    for (let i = 0; i < attempts.length; i++) {
+      const spec = attempts[i];
+      const payload = buildOpenAiBody(spec);
+      try {
+        const res = customTransport
+          ? await customTransport(endpoint, payload, requestedModel, {
+              api: "openai_chat",
+              provider: "deepseek",
+              headers: {},
+              thinkingLevel: normalizedThinkingLevel,
+            })
+          : await postOpenAiJson(endpoint, apiKey, payload, {
+              upstreamTimeoutMs: budget.finalMs,
+            });
+        httpRes = res;
+        lastError = null;
+
+        if (res.statusCode === 200) {
+          try {
+            apiJson = JSON.parse(res.body);
+          } catch {
+            throw new Error("DeepSeek 接口响应不是合法 JSON");
+          }
+          modelText = extractTextFromOpenAiResponse(apiJson);
+          if (modelText) break;
+
+          // 思考模型耗尽 max_tokens（content 为空且 finish_reason=length）时自动重试一次（关闭思考或放大 max_tokens）
+          const finishReason = apiJson?.choices?.[0]?.finish_reason || "";
+          if (!retriedForEmptyContent) {
+            retriedForEmptyContent = true;
+            const retrySpec =
+              isDeepSeekModel && !isReasoner && !spec.disableThinking
+                ? {
+                    includeResponseFormat: spec.includeResponseFormat,
+                    disableThinking: true,
+                    maxTokens: Math.max(spec.maxTokens, 2048),
+                  }
+                : {
+                    includeResponseFormat: spec.includeResponseFormat,
+                    disableThinking: false,
+                    maxTokens: Math.min(Math.max(spec.maxTokens * 2, 4096), 8192),
+                  };
+            attempts.splice(i + 1, 0, retrySpec);
+            continue;
+          }
+          void finishReason;
+          break;
+        }
+
+        if (res.statusCode === 400 && i < attempts.length - 1) {
+          continue;
+        }
+        break;
+      } catch (err) {
+        if (err?.message === "DeepSeek 接口响应不是合法 JSON") {
+          throw err;
+        }
+        lastError = err;
+        httpRes = null;
+        break;
+      }
+    }
+
+    if (lastError) {
+      throw new Error(
+        `调用 DeepSeek 接口网络异常：${redactSecrets(lastError?.message || lastError, [apiKey])}`
+      );
+    }
+
+    if (!httpRes || httpRes.statusCode !== 200) {
+      throw new Error(
+        formatFriendlyOpenAiError(
+          httpRes?.statusCode || 0,
+          httpRes?.body || "",
+          apiKey,
+          requestedModel
+        )
+      );
+    }
+
+    if (!modelText) {
+      const finishReason = apiJson?.choices?.[0]?.finish_reason || "unknown";
+      const reasoningTokens =
+        apiJson?.usage?.completion_tokens_details?.reasoning_tokens;
+      if (finishReason === "length") {
+        const detail =
+          typeof reasoningTokens === "number"
+            ? `finish_reason=length, reasoning_tokens=${reasoningTokens}`
+            : "finish_reason=length";
+        throw new Error(
+          `DeepSeek 思考过程耗尽了输出 token 上限（${detail}），未输出最终 JSON；请点「换一批」或将思考深度切换为「极简」。`
+        );
+      }
+      throw new Error(
+        `DeepSeek 未返回候选文本（finish_reason=${finishReason}），请检查模型配置或稍后重试`
+      );
+    }
+
+    const parsedOutput = parseJsonModelText(modelText);
+    const candidates = normalizeCandidates(parsedOutput);
+    const scene =
+      typeof parsedOutput?.scene === "string" && SCENE_ENUM.includes(parsedOutput.scene)
+        ? parsedOutput.scene
+        : trimmedDraft
+          ? "draft_expand"
+          : "next_unfinished_step";
+
+    const modelMeta = getModelMeta(requestedModel);
+    const result = {
+      conversationId,
+      requestedModel,
+      model: requestedModel,
+      modelLabel: modelMeta.shortLabel || requestedModel,
+      apiUsed: "openai_chat",
+      provider: "deepseek",
+      thinkingLevel: normalizedThinkingLevel,
+      fallbackUsed: false,
+      fallbackReason: "",
+      scene,
+      isDraftExpand: Boolean(trimmedDraft),
+      basedOnStepIndex: anchorStep,
+      latestStepIndex: summary?.latestStepIndex ?? anchorStep,
+      turnCountUsed: extracted.turns.length,
+      candidates,
+      generatedAt: new Date().toISOString(),
+      fromCache: false,
+    };
+
+    if (!trimmedDraft) {
+      if (predictionCache.size >= MAX_CACHE_ENTRIES) {
+        const oldestKey = predictionCache.keys().next().value;
+        if (oldestKey) predictionCache.delete(oldestKey);
+      }
+      predictionCache.set(cacheKey, result);
+    }
+
+    return result;
+  }
 
   const cascade = buildAttemptCascade(requestedModel);
   let usedAttempt = cascade[0];
