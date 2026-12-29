@@ -874,6 +874,97 @@ test("6. DeepSeek 自定义 Provider（deepseek-flash、mcp_config env、端点�
     // 3) 密钥脱敏应覆盖 sk-... 格式
     const redacted = redactSecrets("Authorization: Bearer sk-abcdef1234567890123456");
     assert.ok(!redacted.includes("sk-abcdef1234567890123456"));
+
+    // 4) 思考耗尽（finish_reason=length 且 content 为空）应自动关闭思考重试一次并成功
+    const retryPayloads = [];
+    const recovered = await predictNextSentences({
+      conversationId: FIXTURE_IDS.mainReady,
+      brainDir,
+      personaPath: userPersonaPath,
+      defaultPersonaPath: templatePath,
+      model: "deepseek-flash",
+      thinkingLevel: "low",
+      forceRefresh: true,
+      customTransport: async (_ep, body) => {
+        retryPayloads.push(body);
+        if (retryPayloads.length === 1) {
+          assert.ok(body.max_tokens >= 4096, "DeepSeek low 思考档位 max_tokens 应 >= 4096");
+          return {
+            statusCode: 200,
+            body: JSON.stringify({
+              choices: [
+                {
+                  finish_reason: "length",
+                  message: { role: "assistant", content: "", reasoning_content: "long thinking..." },
+                },
+              ],
+              usage: { completion_tokens_details: { reasoning_tokens: 4096 } },
+            }),
+          };
+        }
+        assert.deepEqual(body.thinking, { type: "disabled" });
+        return {
+          statusCode: 200,
+          body: JSON.stringify({
+            choices: [
+              {
+                finish_reason: "stop",
+                message: {
+                  role: "assistant",
+                  content: JSON.stringify({
+                    scene: "verify_or_probe",
+                    candidates: [
+                      { tag: "复测", text: "重新跑一遍离线单测，确认重试分支已覆盖。" },
+                      { tag: "查日志", text: "把刚才空响应时的 finish_reason 贴一下。" },
+                      { tag: "收束", text: "只改重试逻辑，别动其他文件。" },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+        };
+      },
+    });
+    assert.equal(retryPayloads.length, 2, "思考耗尽返回空 content 时应自动关闭思考重试");
+    assert.equal(recovered.candidates.length, 3);
+
+    // 5) minimal 思考档位在 deepseek-flash 上应直接传递 thinking: { type: "disabled" }
+    let minimalPayload = null;
+    await predictNextSentences({
+      conversationId: FIXTURE_IDS.mainReady,
+      brainDir,
+      personaPath: userPersonaPath,
+      defaultPersonaPath: templatePath,
+      model: "deepseek-flash",
+      thinkingLevel: "minimal",
+      forceRefresh: true,
+      customTransport: async (_ep, body) => {
+        minimalPayload = body;
+        return {
+          statusCode: 200,
+          body: JSON.stringify({
+            choices: [
+              {
+                finish_reason: "stop",
+                message: {
+                  role: "assistant",
+                  content: JSON.stringify({
+                    scene: "wrap_up",
+                    candidates: [
+                      { tag: "推进", text: "直接重新构建并安装到本机插件目录验证一下。" },
+                      { tag: "核对", text: "把修改的文件清单和测试结果贴出来看看。" },
+                      { tag: "提交", text: "没问题就把这次修复提交并推送到远端。" },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+        };
+      },
+    });
+    assert.deepEqual(minimalPayload?.thinking, { type: "disabled" });
   } finally {
     if (prevProvider === undefined) delete process.env.PREDICTOR_PROVIDER;
     else process.env.PREDICTOR_PROVIDER = prevProvider;

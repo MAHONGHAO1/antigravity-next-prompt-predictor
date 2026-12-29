@@ -1287,15 +1287,28 @@ export async function predictNextSentences({
       `其中 candidates 必须包含 3 到 4 条不重复的候选句。`;
     const systemContent = `${personaPrompt}${jsonContract}`;
     const isReasoner = /reasoner|r1/i.test(requestedModel);
+    const isDeepSeekModel = /^deepseek/i.test(requestedModel);
+    const openAiMaxTokensByLevel = {
+      minimal: 1024,
+      low: 4096,
+      medium: 6144,
+      high: 8192,
+    };
+    const baseMaxTokens =
+      openAiMaxTokensByLevel[normalizedThinkingLevel] || 6144;
 
-    const buildOpenAiBody = (includeResponseFormat) => {
+    const buildOpenAiBody = ({
+      includeResponseFormat = true,
+      disableThinking = false,
+      maxTokens = baseMaxTokens,
+    } = {}) => {
       const payload = {
         model: requestedModel,
         messages: [
           { role: "system", content: systemContent },
           { role: "user", content: userPrompt },
         ],
-        max_tokens: budget.maxOutputTokens,
+        max_tokens: maxTokens,
         stream: false,
       };
       if (!isReasoner) {
@@ -1304,16 +1317,45 @@ export async function predictNextSentences({
       if (includeResponseFormat && !isReasoner) {
         payload.response_format = { type: "json_object" };
       }
+      if (disableThinking && isDeepSeekModel && !isReasoner) {
+        payload.thinking = { type: "disabled" };
+      }
       return payload;
     };
 
+    const initialDisableThinking =
+      normalizedThinkingLevel === "minimal" && isDeepSeekModel && !isReasoner;
+    const attempts = [
+      {
+        includeResponseFormat: !isReasoner,
+        disableThinking: initialDisableThinking,
+        maxTokens: baseMaxTokens,
+      },
+    ];
+    if (initialDisableThinking) {
+      attempts.push({
+        includeResponseFormat: !isReasoner,
+        disableThinking: false,
+        maxTokens: Math.max(baseMaxTokens, 4096),
+      });
+    }
+    if (!isReasoner) {
+      attempts.push({
+        includeResponseFormat: false,
+        disableThinking: false,
+        maxTokens: Math.max(baseMaxTokens, 4096),
+      });
+    }
+
     let httpRes = null;
     let lastError = null;
-    const formatsToTry = isReasoner ? [false] : [true, false];
+    let apiJson = null;
+    let modelText = "";
+    let retriedForEmptyContent = false;
 
-    for (let i = 0; i < formatsToTry.length; i++) {
-      const useJsonMode = formatsToTry[i];
-      const payload = buildOpenAiBody(useJsonMode);
+    for (let i = 0; i < attempts.length; i++) {
+      const spec = attempts[i];
+      const payload = buildOpenAiBody(spec);
       try {
         const res = customTransport
           ? await customTransport(endpoint, payload, requestedModel, {
@@ -1327,12 +1369,47 @@ export async function predictNextSentences({
             });
         httpRes = res;
         lastError = null;
-        if (res.statusCode === 200) break;
-        if (res.statusCode === 400 && useJsonMode && i < formatsToTry.length - 1) {
+
+        if (res.statusCode === 200) {
+          try {
+            apiJson = JSON.parse(res.body);
+          } catch {
+            throw new Error("DeepSeek 接口响应不是合法 JSON");
+          }
+          modelText = extractTextFromOpenAiResponse(apiJson);
+          if (modelText) break;
+
+          // 思考模型耗尽 max_tokens（content 为空且 finish_reason=length）时自动重试一次（关闭思考或放大 max_tokens）
+          const finishReason = apiJson?.choices?.[0]?.finish_reason || "";
+          if (!retriedForEmptyContent) {
+            retriedForEmptyContent = true;
+            const retrySpec =
+              isDeepSeekModel && !isReasoner && !spec.disableThinking
+                ? {
+                    includeResponseFormat: spec.includeResponseFormat,
+                    disableThinking: true,
+                    maxTokens: Math.max(spec.maxTokens, 2048),
+                  }
+                : {
+                    includeResponseFormat: spec.includeResponseFormat,
+                    disableThinking: false,
+                    maxTokens: Math.min(Math.max(spec.maxTokens * 2, 4096), 8192),
+                  };
+            attempts.splice(i + 1, 0, retrySpec);
+            continue;
+          }
+          void finishReason;
+          break;
+        }
+
+        if (res.statusCode === 400 && i < attempts.length - 1) {
           continue;
         }
         break;
       } catch (err) {
+        if (err?.message === "DeepSeek 接口响应不是合法 JSON") {
+          throw err;
+        }
         lastError = err;
         httpRes = null;
         break;
@@ -1356,16 +1433,22 @@ export async function predictNextSentences({
       );
     }
 
-    let apiJson;
-    try {
-      apiJson = JSON.parse(httpRes.body);
-    } catch {
-      throw new Error("DeepSeek 接口响应不是合法 JSON");
-    }
-
-    const modelText = extractTextFromOpenAiResponse(apiJson);
     if (!modelText) {
-      throw new Error("DeepSeek 未返回候选文本，请检查模型配置或稍后重试");
+      const finishReason = apiJson?.choices?.[0]?.finish_reason || "unknown";
+      const reasoningTokens =
+        apiJson?.usage?.completion_tokens_details?.reasoning_tokens;
+      if (finishReason === "length") {
+        const detail =
+          typeof reasoningTokens === "number"
+            ? `finish_reason=length, reasoning_tokens=${reasoningTokens}`
+            : "finish_reason=length";
+        throw new Error(
+          `DeepSeek 思考过程耗尽了输出 token 上限（${detail}），未输出最终 JSON；请点「换一批」或将思考深度切换为「极简」。`
+        );
+      }
+      throw new Error(
+        `DeepSeek 未返回候选文本（finish_reason=${finishReason}），请检查模型配置或稍后重试`
+      );
     }
 
     const parsedOutput = parseJsonModelText(modelText);
