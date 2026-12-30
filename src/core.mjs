@@ -5,8 +5,18 @@ export {
   DEFAULT_TEMPLATE_PERSONA_PATH as DEFAULT_PERSONA_PATH,
   PROJECT_ROOT,
   ensurePersonaFile,
+  resolveDataDirEnv,
   resolvePersonaPaths,
 } from "./persona.mjs";
+
+export {
+  DOMAIN_DEFINITIONS,
+  buildDomainOverlayBlock,
+  detectDialogueDomains,
+  formatDomainLabels,
+  formatWorkspaceGitLine,
+  inspectWorkspaceGitState,
+} from "./context-intel.mjs";
 
 export {
   MAX_CHARS_PER_MESSAGE,
@@ -34,6 +44,7 @@ export {
 export {
   DEFAULT_LENGTH_MODE,
   DEFAULT_THINKING_LEVEL,
+  FAST_TRACK_MODEL,
   GEMINI_MODEL,
   LENGTH_MODE_OPTIONS,
   MODEL_OPTIONS,
@@ -45,19 +56,24 @@ export {
   resolveEffectiveThinkingLevel,
   resolveGeminiApiKey,
   resolveOutboundProxyUrl,
+  supportsDualTrack,
 } from "./gemini.mjs";
 
 export {
   DEFAULT_STYLE_MEMORY_PATH,
   MAX_MEMORY_ENTRIES,
+  MAX_PINNED_ENTRIES,
   classifyOutcomeAgainstCandidates,
   computeMemoryStats,
   computeTextSimilarity,
+  deleteStyleMemory,
   getStyleMemoryMtimeMs,
+  listStyleMemoryEntries,
   loadStyleMemory,
   recordStyleMemory,
   resolveMemoryPath,
   retrieveRelevantMemory,
+  togglePinStyleMemory,
 } from "./memory.mjs";
 
 export {

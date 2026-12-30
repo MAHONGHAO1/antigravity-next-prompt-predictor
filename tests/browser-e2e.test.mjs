@@ -11,6 +11,7 @@ import {
   DEFAULT_QUICK_PHRASES,
   DEFAULT_TEMPLATE_PERSONA_PATH,
   DEFAULT_THINKING_LEVEL,
+  FAST_TRACK_MODEL,
   GEMINI_MODEL,
   LENGTH_MODE_OPTIONS,
   MODEL_OPTIONS,
@@ -107,11 +108,21 @@ async function buildFixturePollState(
     thinkingLevelOptions: THINKING_LEVEL_OPTIONS,
     lengthMode: DEFAULT_LENGTH_MODE,
     lengthModeOptions: LENGTH_MODE_OPTIONS,
-    memoryStats: { total: 0, recentCount: 0, exactHits: 0, editedHits: 0, hitRatePct: 0 },
+    dualTrack: true,
+    fastTrackModel: FAST_TRACK_MODEL,
+    memoryStats: {
+      total: 0,
+      pinnedCount: 0,
+      recentCount: 0,
+      exactHits: 0,
+      editedHits: 0,
+      hitRatePct: 0,
+    },
     prefs: {
       model: GEMINI_MODEL,
       thinkingLevel: DEFAULT_THINKING_LEVEL,
       lengthMode: DEFAULT_LENGTH_MODE,
+      dualTrack: true,
       quickPhrases: DEFAULT_QUICK_PHRASES.map((p) => ({ ...p })),
     },
     personaPath: DEFAULT_TEMPLATE_PERSONA_PATH,
@@ -282,7 +293,7 @@ function createCdpClient(wsUrl) {
   };
 }
 
-test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默认锁定、轮询/Tab 零重建、Ctrl+Enter 直发与防串台改绑", async (t) => {
+test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双轨静默升级与交互锁、记忆抽屉、轮询/Tab 零重建、Ctrl+Enter 直发与防串台改绑", async (t) => {
   const browserPath = resolveBrowserExecutable();
   if (!browserPath) {
     t.skip("未检测到 Chrome/Edge/Chromium，跳过浏览器 E2E");
@@ -303,10 +314,62 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
     model: GEMINI_MODEL,
     thinkingLevel: DEFAULT_THINKING_LEVEL,
     lengthMode: DEFAULT_LENGTH_MODE,
+    dualTrack: true,
     quickPhrases: DEFAULT_QUICK_PHRASES.map((p) => ({ ...p })),
   };
-  const mockFeedbacks = [];
+  let mockMemories = [
+    {
+      id: "mem_seed_1",
+      ts: "2026-12-25T08:01:00.000Z",
+      outcome: "exact_hit",
+      pinned: false,
+      domains: ["engineering"],
+      scene: "verify_or_probe",
+      aiHook: "改动已完成，要不要提交？",
+      userReply: "先贴一下改动清单和单测日志再提交。",
+    },
+    {
+      id: "mem_seed_2",
+      ts: "2026-12-25T08:02:00.000Z",
+      outcome: "self_written",
+      pinned: false,
+      domains: ["oss_docs"],
+      scene: "trim_or_redirect",
+      aiHook: "文案已更新，请审阅。",
+      userReply: "AI味太重，说人话重写首屏。",
+    },
+  ];
+  let mockMemSeq = 3;
+
+  const getMockMemoryStats = () => {
+    const pinnedCount = mockMemories.filter((m) => m.pinned).length;
+    const exactHits = mockMemories.filter((m) => m.outcome === "exact_hit").length;
+    const editedHits = mockMemories.filter((m) => m.outcome === "edited_hit").length;
+    const total = mockMemories.length;
+    return {
+      total,
+      pinnedCount,
+      recentCount: total,
+      exactHits,
+      editedHits,
+      hitRatePct:
+        total > 0 ? Math.round(((exactHits + editedHits) / total) * 100) : 0,
+    };
+  };
+
+  const getOrderedMockMemories = () => {
+    const pinned = mockMemories.filter((m) => m.pinned).reverse();
+    const regular = mockMemories.filter((m) => !m.pinned).reverse();
+    return [...pinned, ...regular];
+  };
+
+  const FAST_34_TOP1 = "极速初稿34：按最小方案先改并跑测试。";
+  const DEEP_34_TOP1 = "按这个最小方案改，跑完贴输出。";
+  const FAST_36_TOP1 = "极速初稿36：直接跑回归测试并贴日志。";
+  const DEEP_36_TOP1 = "深度版36：按最小改动补齐边界单测，贴出完整通过日志再提交。";
+
   const initState = await buildFixturePollState(brainDir);
+  initState.memoryStats = getMockMemoryStats();
   assert.equal(initState.activeConversationId, FIXTURE_IDS.mainReady);
 
   const hostPageHtml = createHostPageHtml(appHtmlWithCsp, {
@@ -335,8 +398,11 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
               followLatest: args?.followLatest !== false,
             });
             state.model = mockPrefs.model;
+            state.thinkingLevel = mockPrefs.thinkingLevel;
             state.lengthMode = mockPrefs.lengthMode;
-            state.prefs = mockPrefs;
+            state.dualTrack = mockPrefs.dualTrack;
+            state.memoryStats = getMockMemoryStats();
+            state.prefs = { ...mockPrefs };
             result = {
               content: [{ type: "text", text: "ok" }],
               structuredContent: { kind: "poll_state", ...state },
@@ -351,30 +417,58 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
             if (typeof args?.lengthMode === "string" && args.lengthMode.trim()) {
               mockPrefs.lengthMode = args.lengthMode.trim();
             }
+            if (typeof args?.dualTrack === "boolean") {
+              mockPrefs.dualTrack = args.dualTrack;
+            }
             if (Array.isArray(args?.quickPhrases) && args.quickPhrases.length > 0) {
               mockPrefs.quickPhrases = args.quickPhrases;
             }
             result = {
               content: [{ type: "text", text: "saved" }],
-              structuredContent: { kind: "prefs_saved", prefs: mockPrefs },
+              structuredContent: { kind: "prefs_saved", prefs: { ...mockPrefs } },
             };
           } else if (name === "app_record_feedback") {
-            mockFeedbacks.push(args);
-            const hits = mockFeedbacks.filter(
-              (f) => f.outcome === "exact_hit" || f.outcome === "edited_hit"
-            ).length;
+            mockMemories.push({
+              id: `mem_fb_${mockMemSeq++}`,
+              ts: new Date().toISOString(),
+              outcome: args?.outcome || "self_written",
+              pinned: false,
+              domains: Array.isArray(args?.domains) ? args.domains : [],
+              scene: args?.scene || "",
+              aiHook: args?.aiHook || "",
+              userReply: args?.userReply || "",
+            });
             result = {
               content: [{ type: "text", text: "recorded" }],
               structuredContent: {
                 kind: "feedback_recorded",
                 recorded: true,
-                memoryStats: {
-                  total: mockFeedbacks.length,
-                  recentCount: mockFeedbacks.length,
-                  exactHits: mockFeedbacks.filter((f) => f.outcome === "exact_hit").length,
-                  editedHits: mockFeedbacks.filter((f) => f.outcome === "edited_hit").length,
-                  hitRatePct: Math.round((hits / Math.max(1, mockFeedbacks.length)) * 100),
-                },
+                memoryStats: getMockMemoryStats(),
+              },
+            };
+          } else if (name === "app_manage_memory") {
+            const action = String(args?.action || "list");
+            const targetId = String(args?.id || "");
+            let ok = true;
+            if (action === "pin") {
+              const target = mockMemories.find((m) => m.id === targetId);
+              if (target) {
+                target.pinned = !target.pinned;
+              } else {
+                ok = false;
+              }
+            } else if (action === "delete") {
+              const prevLen = mockMemories.length;
+              mockMemories = mockMemories.filter((m) => m.id !== targetId);
+              ok = mockMemories.length < prevLen;
+            }
+            result = {
+              content: [{ type: "text", text: ok ? "ok" : "noop" }],
+              structuredContent: {
+                kind: "memory_list",
+                ok,
+                entries: getOrderedMockMemories(),
+                memoryStats: getMockMemoryStats(),
               },
             };
           } else if (name === "app_predict_next") {
@@ -384,30 +478,68 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
             const draftMode =
               args?.draftMode ||
               (draftHint.length > 25 || draftHint.includes("\n") ? "polish" : isDraftExpand ? "expand" : "");
-            const reqModel = args?.model || mockPrefs.model;
-            if (reqModel === "gemini-4-carbon") {
+            const track = String(args?.track || "default");
+            const reqModel =
+              track === "fast" ? FAST_TRACK_MODEL : args?.model || mockPrefs.model;
+            const tPath = convId ? getTranscriptPath(convId, brainDir) : null;
+            const tSummary = tPath ? inspectTranscriptSummary(tPath) : null;
+            const stepAnchor =
+              typeof tSummary?.latestReadyPlannerStepIndex === "number"
+                ? tSummary.latestReadyPlannerStepIndex
+                : typeof tSummary?.latestStepIndex === "number"
+                  ? tSummary.latestStepIndex
+                  : 34;
+
+            if (track === "fast") {
+              await wait(30);
+            } else if (track === "deep") {
+              await wait(260);
+            } else if (reqModel === "gemini-4-carbon") {
               await wait(380);
             }
+
             const modelMeta =
               MODEL_OPTIONS.find((m) => m.id === reqModel) || { shortLabel: reqModel };
+            const isStep36 = stepAnchor >= 36;
             result = {
               content: [{ type: "text", text: "predicted" }],
               structuredContent: {
                 kind: "prediction_result",
                 conversationId: convId || null,
+                track,
                 model: reqModel,
                 modelLabel: modelMeta.shortLabel || reqModel,
                 apiUsed: "interactions",
-                thinkingLevel: args?.thinkingLevel || mockPrefs.thinkingLevel,
-                effectiveThinkingLevel: args?.thinkingLevel || mockPrefs.thinkingLevel,
+                thinkingLevel:
+                  track === "fast"
+                    ? "minimal"
+                    : args?.thinkingLevel || mockPrefs.thinkingLevel,
+                effectiveThinkingLevel:
+                  track === "fast"
+                    ? "minimal"
+                    : args?.thinkingLevel || mockPrefs.thinkingLevel,
                 lengthMode: args?.lengthMode || mockPrefs.lengthMode,
                 draftMode,
-                durationMs: reqModel === "gemini-4-carbon" ? 380 : 120,
-                scene: draftMode === "polish" ? "draft_polish" : isDraftExpand ? "draft_expand" : "verify_or_probe",
+                domains: ["engineering"],
+                domainLabels: ["代码研发"],
+                durationMs:
+                  track === "fast"
+                    ? 30
+                    : track === "deep"
+                      ? 260
+                      : reqModel === "gemini-4-carbon"
+                        ? 380
+                        : 120,
+                scene:
+                  draftMode === "polish"
+                    ? "draft_polish"
+                    : isDraftExpand
+                      ? "draft_expand"
+                      : "verify_or_probe",
                 isDraftExpand,
                 aiClosingHook: "方案已就绪，要不要直接开工？",
-                basedOnStepIndex: 34,
-                latestStepIndex: 34,
+                basedOnStepIndex: stepAnchor,
+                latestStepIndex: stepAnchor,
                 turnCountUsed: 5,
                 generatedAt: new Date().toISOString(),
                 fromCache: false,
@@ -418,26 +550,40 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
                       { kind: "rank_3", label: "收束范围", text: `只处理${draftHint}这一处，别改别的。` },
                       { kind: "rank_4", label: "补齐验证", text: `给${draftHint}补一条离线测试。` },
                     ]
-                  : reqModel === "gemini-4-carbon"
+                  : track === "fast"
                     ? [
-                        { kind: "rank_1", label: "★ 迟到旧响应", text: "STALE_CARBON_RESPONSE_MUST_BE_DROPPED" },
-                        { kind: "rank_2", label: "备选", text: "STALE_2" },
-                        { kind: "rank_3", label: "备选", text: "STALE_3" },
-                        { kind: "rank_4", label: "备选", text: "STALE_4" },
+                        { kind: "rank_1", label: "★ 极速首推", text: isStep36 ? FAST_36_TOP1 : FAST_34_TOP1 },
+                        { kind: "rank_2", label: "追问边界", text: "极速初稿：断网或异常时会怎么表现？" },
+                        { kind: "rank_3", label: "收束范围", text: "极速初稿：先只改这一个模块。" },
+                        { kind: "rank_4", label: "核对清单", text: "极速初稿：跑完贴一下 diff 清单。" },
                       ]
-                    : reqModel === "gemini-3.8-flash"
+                    : track === "deep"
                       ? [
-                          { kind: "rank_1", label: "★ 新模型响应", text: "FRESH_38_FLASH_RESPONSE_WINS" },
+                          { kind: "rank_1", label: "★ 直接拍板", text: isStep36 ? DEEP_36_TOP1 : DEEP_34_TOP1 },
                           { kind: "rank_2", label: "追问边界", text: "这处断网或没权限时会怎样？" },
                           { kind: "rank_3", label: "收束范围", text: "先别动无关文件，只改这一个模块。" },
                           { kind: "rank_4", label: "核对清单", text: "测完把改动清单贴一下直接 commit。" },
                         ]
-                      : [
-                          { kind: "rank_1", label: "★ 直接拍板", text: "按这个最小方案改，跑完贴输出。" },
-                          { kind: "rank_2", label: "追问边界", text: "这处断网或没权限时会怎样？" },
-                          { kind: "rank_3", label: "收束范围", text: "先别动无关文件，只改这一个模块。" },
-                          { kind: "rank_4", label: "核对清单", text: "测完把改动清单贴一下直接 commit。" },
-                        ],
+                      : reqModel === "gemini-4-carbon"
+                        ? [
+                            { kind: "rank_1", label: "★ 迟到旧响应", text: "STALE_CARBON_RESPONSE_MUST_BE_DROPPED" },
+                            { kind: "rank_2", label: "备选", text: "STALE_2" },
+                            { kind: "rank_3", label: "备选", text: "STALE_3" },
+                            { kind: "rank_4", label: "备选", text: "STALE_4" },
+                          ]
+                        : reqModel === "gemini-3.8-flash"
+                          ? [
+                              { kind: "rank_1", label: "★ 新模型响应", text: "FRESH_38_FLASH_RESPONSE_WINS" },
+                              { kind: "rank_2", label: "追问边界", text: "这处断网或没权限时会怎样？" },
+                              { kind: "rank_3", label: "收束范围", text: "先别动无关文件，只改这一个模块。" },
+                              { kind: "rank_4", label: "核对清单", text: "测完把改动清单贴一下直接 commit。" },
+                            ]
+                          : [
+                              { kind: "rank_1", label: "★ 直接拍板", text: DEEP_34_TOP1 },
+                              { kind: "rank_2", label: "追问边界", text: "这处断网或没权限时会怎样？" },
+                              { kind: "rank_3", label: "收束范围", text: "先别动无关文件，只改这一个模块。" },
+                              { kind: "rank_4", label: "核对清单", text: "测完把改动清单贴一下直接 commit。" },
+                            ],
               },
             };
           } else {
@@ -595,6 +741,7 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
       return r.result?.value;
     };
 
+    // 双轨路径 A（无交互静默升级）：首屏并发 fast(~30ms) + deep(~260ms)，无交互时静默升级为深度版且不弹横幅
     let readySnapshot = null;
     for (let i = 0; i < 60; i++) {
       readySnapshot = await evalIframe(`(() => {
@@ -607,22 +754,35 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
           activeIdx: cards.findIndex((c) => c.classList.contains("active")),
           cardTexts: cards.map((c) => c.querySelector(".card-text")?.textContent || ""),
           inputVal: document.getElementById("composer-input")?.value || "",
+          upgradeVisible: document.getElementById("upgrade-banner")?.classList.contains("visible") || false,
         };
       })()`);
-      if (readySnapshot.cardCount === 4 && readySnapshot.statusText.startsWith("基于 step #")) {
+      if (
+        readySnapshot.cardCount === 4 &&
+        readySnapshot.cardTexts[0] === DEEP_34_TOP1 &&
+        readySnapshot.statusText.includes("4 Hydrogen") &&
+        !readySnapshot.statusText.includes("极速初稿")
+      ) {
         break;
       }
-      await wait(150);
+      await wait(80);
     }
 
+    const initTracks = await evalHost(
+      "window.__e2e.toolCalls.filter(c => c.name === 'app_predict_next').map(c => c.args?.track)"
+    );
+    assert.ok(initTracks.includes("fast"), `双轨首屏必须并发触发 fast 轨: ${JSON.stringify(initTracks)}`);
+    assert.ok(initTracks.includes("deep"), `双轨首屏必须并发触发 deep 轨: ${JSON.stringify(initTracks)}`);
     assert.equal(readySnapshot.selectVal, FIXTURE_IDS.mainReady);
     assert.ok(readySnapshot.statusText.includes("已绑定"));
     assert.equal(readySnapshot.optionCount, 3);
     assert.equal(readySnapshot.cardCount, 4);
     assert.equal(readySnapshot.activeIdx, 0);
-    assert.equal(readySnapshot.inputVal, readySnapshot.cardTexts[0]);
+    assert.equal(readySnapshot.cardTexts[0], DEEP_34_TOP1, "无交互时应静默升级为深度版候选");
+    assert.equal(readySnapshot.inputVal, DEEP_34_TOP1);
+    assert.equal(readySnapshot.upgradeVisible, false, "静默升级后不得弹出切换横幅");
 
-    // 物理防闪烁验证：跨越自动轮询 + 4 次 Tab 切换 DOM 节点不被重建
+    // 物理防闪烁验证：静默升级后跨越自动轮询 + 4 次 Tab 切换 DOM 节点不被重建
     await evalIframe(`document.querySelectorAll(".card")[0].__stableToken = "keep_alive";`);
     const beforePolls = await evalHost(
       "window.__e2e.toolCalls.filter(c => c.name === 'app_poll_state').length"
@@ -647,6 +807,188 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
       assert.equal(snap.inputVal, readySnapshot.cardTexts[expectedIdx]);
       assert.equal(snap.stableToken, "keep_alive");
     }
+
+    // 双轨路径 B（交互锁 + 提示横幅）：推进到 step #36 触发双轨，快轨到达瞬间触发 pointerenter 锁卡，慢轨到达后弹 #upgrade-banner 且不偷换卡片，点 #btn-apply-deep 才切换
+    const mainTranscriptPath = getTranscriptPath(FIXTURE_IDS.mainReady, brainDir);
+    fs.appendFileSync(
+      mainTranscriptPath,
+      `\n${JSON.stringify({
+        step_index: 35,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date(Date.parse("2026-12-25T08:50:00Z")).toISOString(),
+        content: "<USER_REQUEST>\n第8轮用户提问：请跑一遍双轨回归验证\n</USER_REQUEST>",
+      })}\n${JSON.stringify({
+        step_index: 36,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: new Date(Date.parse("2026-12-25T08:50:05Z")).toISOString(),
+        content: "第8轮AI最终结论回复：双轨逻辑已实现，是否补全浏览器端到端回归？",
+      })}`,
+      "utf8"
+    );
+
+    const fastLockedSnap = await evalIframe(`new Promise((resolve, reject) => {
+      const area = document.getElementById("candidates-area");
+      const timer = setTimeout(() => {
+        observer.disconnect();
+        reject(new Error("等待 step #36 极速初稿渲染超时"));
+      }, 4000);
+      const observer = new MutationObserver(() => {
+        const topText = document.querySelectorAll(".card-text")[0]?.textContent || "";
+        if (topText === ${JSON.stringify(FAST_36_TOP1)}) {
+          clearTimeout(timer);
+          observer.disconnect();
+          const statusDuringFast = document.getElementById("status-text")?.textContent || "";
+          // 在深思轨仍在飞行中立即触发 pointerenter 锁卡
+          area.dispatchEvent(new PointerEvent("pointerenter", { bubbles: false }));
+          resolve({ topText, statusDuringFast });
+        }
+      });
+      observer.observe(area, { childList: true, subtree: true, characterData: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+    })`);
+    assert.equal(fastLockedSnap.topText, FAST_36_TOP1);
+    assert.ok(
+      fastLockedSnap.statusDuringFast.includes("极速初稿"),
+      `快轨先出时状态栏应提示极速初稿(深思中…): ${fastLockedSnap.statusDuringFast}`
+    );
+
+    let lockedBannerSnap = null;
+    for (let i = 0; i < 40; i++) {
+      lockedBannerSnap = await evalIframe(`({
+        bannerVisible: document.getElementById("upgrade-banner")?.classList.contains("visible") || false,
+        bannerText: document.getElementById("upgrade-text")?.textContent || "",
+        topText: document.querySelectorAll(".card-text")[0]?.textContent || "",
+        inputVal: document.getElementById("composer-input")?.value || "",
+      })`);
+      if (lockedBannerSnap.bannerVisible) break;
+      await wait(50);
+    }
+    assert.equal(lockedBannerSnap.bannerVisible, true, "交互锁生效后深思轨就绪必须弹出 #upgrade-banner");
+    assert.ok(lockedBannerSnap.bannerText.includes("4 Hydrogen"));
+    assert.equal(
+      lockedBannerSnap.topText,
+      FAST_36_TOP1,
+      "交互锁必须阻止深思轨静默覆写当前卡片"
+    );
+    assert.equal(lockedBannerSnap.inputVal, FAST_36_TOP1);
+
+    // 点击 #btn-apply-deep 应用深度版候选
+    await evalIframe(`document.getElementById("btn-apply-deep").click();`);
+    const appliedDeepSnap = await evalIframe(`({
+      bannerVisible: document.getElementById("upgrade-banner")?.classList.contains("visible") || false,
+      topText: document.querySelectorAll(".card-text")[0]?.textContent || "",
+      inputVal: document.getElementById("composer-input")?.value || "",
+      statusText: document.getElementById("status-text")?.textContent || "",
+    })`);
+    assert.equal(appliedDeepSnap.bannerVisible, false, "点击切换深度版后横幅应收起");
+    assert.equal(appliedDeepSnap.topText, DEEP_36_TOP1, "点击切换深度版后应渲染深度候选");
+    assert.equal(appliedDeepSnap.inputVal, DEEP_36_TOP1);
+    assert.ok(appliedDeepSnap.statusText.includes("基于 step #36"));
+    assert.ok(appliedDeepSnap.statusText.includes("4 Hydrogen"));
+
+    // #memory-drawer 抽屉验证：点击 #memory-badge 展开、关闭双轨开关、钉选与删除记忆条目
+    await evalIframe(`document.getElementById("memory-badge").click();`);
+    let drawerSnap = null;
+    for (let i = 0; i < 30; i++) {
+      drawerSnap = await evalIframe(`({
+        open: document.getElementById("memory-drawer")?.classList.contains("open") || false,
+        dualChecked: document.getElementById("chk-dual-track")?.checked ?? null,
+        itemIds: [...document.querySelectorAll("#memory-list .memory-item")].map(el => el.dataset.id),
+      })`);
+      if (drawerSnap.open && drawerSnap.itemIds.length === 2) break;
+      await wait(60);
+    }
+    assert.equal(drawerSnap.open, true, "点击 #memory-badge 应展开 #memory-drawer");
+    assert.equal(drawerSnap.dualChecked, true);
+    assert.deepEqual(drawerSnap.itemIds, ["mem_seed_2", "mem_seed_1"]);
+
+    // 记忆抽屉防重建校验：展开状态下触发轮询不得销毁重建 #memory-list DOM 节点
+    await evalIframe(`document.querySelector("#memory-list .memory-item").__memStable = "keep_drawer";`);
+    const beforeDrawerPolls = await evalHost(
+      "window.__e2e.toolCalls.filter(c => c.name === 'app_poll_state').length"
+    );
+    await evalIframe(`document.dispatchEvent(new Event("visibilitychange"));`);
+    for (let i = 0; i < 20; i++) {
+      const curPolls = await evalHost(
+        "window.__e2e.toolCalls.filter(c => c.name === 'app_poll_state').length"
+      );
+      if (curPolls > beforeDrawerPolls) break;
+      await wait(50);
+    }
+    assert.equal(
+      await evalIframe(`document.querySelector("#memory-list .memory-item")?.__memStable || ""`),
+      "keep_drawer",
+      "轮询状态未变时 #memory-list DOM 不得重建"
+    );
+
+    // 切换 #chk-dual-track 为关闭 -> 调用 app_save_prefs({ dualTrack: false })
+    await evalIframe(`(() => {
+      const chk = document.getElementById("chk-dual-track");
+      chk.checked = false;
+      chk.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    let dualTrackSaveCall = null;
+    for (let i = 0; i < 30; i++) {
+      dualTrackSaveCall = await evalHost(
+        "window.__e2e.toolCalls.find(c => c.name === 'app_save_prefs' && c.args?.dualTrack === false) || null"
+      );
+      if (dualTrackSaveCall) break;
+      await wait(60);
+    }
+    assert.ok(dualTrackSaveCall, "关闭 #chk-dual-track 必须调用 app_save_prefs({ dualTrack: false })");
+
+    // 钉选第二条 mem_seed_1 -> 调 app_manage_memory({ action: "pin", id: "mem_seed_1" }) 并置顶高亮
+    await evalIframe(`document.querySelector('#memory-list .memory-item[data-id="mem_seed_1"] .mem-icon-btn.pin').click();`);
+    let pinnedDrawerSnap = null;
+    for (let i = 0; i < 30; i++) {
+      pinnedDrawerSnap = await evalIframe(`(() => {
+        const items = [...document.querySelectorAll("#memory-list .memory-item")];
+        return {
+          firstId: items[0]?.dataset.id || "",
+          firstPinned: items[0]?.classList.contains("pinned") || false,
+          firstPinIcon: items[0]?.querySelector(".mem-icon-btn.pin")?.textContent || "",
+          firstTag: items[0]?.querySelector(".memory-tag")?.textContent || "",
+          count: items.length,
+        };
+      })()`);
+      if (pinnedDrawerSnap.firstId === "mem_seed_1" && pinnedDrawerSnap.firstPinned) break;
+      await wait(60);
+    }
+    assert.equal(pinnedDrawerSnap.firstId, "mem_seed_1");
+    assert.equal(pinnedDrawerSnap.firstPinned, true);
+    assert.equal(pinnedDrawerSnap.firstPinIcon, "📌");
+    assert.equal(pinnedDrawerSnap.firstTag, "黄金");
+    const pinToolCall = await evalHost(
+      "window.__e2e.toolCalls.find(c => c.name === 'app_manage_memory' && c.args?.action === 'pin' && c.args?.id === 'mem_seed_1') || null"
+    );
+    assert.ok(pinToolCall, "点击钉选按钮应调用 app_manage_memory(pin)");
+
+    // 删除 mem_seed_2 -> 调 app_manage_memory({ action: "delete", id: "mem_seed_2" }) 且列表仅剩 1 条
+    await evalIframe(`document.querySelector('#memory-list .memory-item[data-id="mem_seed_2"] .mem-icon-btn.del').click();`);
+    let deletedDrawerIds = [];
+    for (let i = 0; i < 30; i++) {
+      deletedDrawerIds = await evalIframe(
+        `[...document.querySelectorAll("#memory-list .memory-item")].map(el => el.dataset.id)`
+      );
+      if (deletedDrawerIds.length === 1) break;
+      await wait(60);
+    }
+    assert.deepEqual(deletedDrawerIds, ["mem_seed_1"]);
+    const delToolCall = await evalHost(
+      "window.__e2e.toolCalls.find(c => c.name === 'app_manage_memory' && c.args?.action === 'delete' && c.args?.id === 'mem_seed_2') || null"
+    );
+    assert.ok(delToolCall, "点击删除按钮应调用 app_manage_memory(delete)");
+
+    // 收起记忆抽屉
+    await evalIframe(`document.getElementById("btn-close-memory").click();`);
+    assert.equal(
+      await evalIframe(`document.getElementById("memory-drawer").classList.contains("open")`),
+      false
+    );
 
     // 6 键常用语键盘：核对新 6 键顺序、左键直发（不清空草稿）、右键 / Shift+单击填入输入框不直发
     const keyLabels = await evalIframe(
@@ -988,7 +1330,7 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
 
     assert.equal(exceptions.length, 0, exceptions.join("\n"));
     console.log(
-      `[browser-e2e] 通过（v0.5.0 离线夹具）: ${path.basename(browserPath)} | 0 异常 | 4卡弹性+零重建+⚡直发 | 详略三档+长口语润色+Alt追加 | 私有记忆反馈+竞态抢占 | 防串台安全回退正常`
+      `[browser-e2e] 通过（v0.6.0 离线夹具）: ${path.basename(browserPath)} | 0 异常 | 真双轨静默升级+交互锁横幅 | 记忆抽屉钉选/删除/双轨开关 | 4卡零重建+⚡直发+润色+竞态抢占 | 防串台安全回退正常`
     );
   } finally {
     iframeCdp?.close();

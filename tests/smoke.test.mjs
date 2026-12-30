@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,16 +8,26 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
   DEFAULT_QUICK_PHRASES,
+  FAST_TRACK_MODEL,
   GEMINI_MODEL,
+  MAX_MEMORY_ENTRIES,
+  MAX_PINNED_ENTRIES,
   PROJECT_ROOT,
   buildDialogueContextBlock,
+  buildDomainOverlayBlock,
   computeMemoryStats,
+  deleteStyleMemory,
+  detectDialogueDomains,
   ensurePersonaFile,
   extractAiClosingHook,
   extractLatestTurnExecutionSignals,
   extractRecentDialogueTurns,
+  formatDomainLabels,
+  formatWorkspaceGitLine,
   getTranscriptPath,
   inspectTranscriptSummary,
+  inspectWorkspaceGitState,
+  listStyleMemoryEntries,
   listTopLevelConversations,
   loadStyleMemory,
   loadUiPrefs,
@@ -24,9 +35,14 @@ import {
   recordStyleMemory,
   redactSecrets,
   resolveEffectiveThinkingLevel,
+  resolveMemoryPath,
   resolveOutboundProxyUrl,
+  resolvePersonaPaths,
+  resolvePrefsPath,
   retrieveRelevantMemory,
   saveUiPrefs,
+  supportsDualTrack,
+  togglePinStyleMemory,
   truncateTailHeavy,
 } from "../src/core.mjs";
 import { FIXTURE_IDS, createFixtureBrainDir } from "./helpers.mjs";
@@ -310,6 +326,126 @@ test("1. 隐私裁剪、中间等待废话替换、首轮目标与风格样本�
       if (prevNoProxy === undefined) delete process.env.NO_PROXY;
       else process.env.NO_PROXY = prevNoProxy;
     }
+
+    // 多领域零延迟路由（单域命中、复合命中 engineering + media_content、通用回退与 overlay 拼装）
+    const ossDomains = detectDialogueDomains({
+      initialUserGoal: "优化开源项目 README 首屏文案，去掉 AI味，对标高星项目",
+      aiClosingHook: "文档已更新完，要不要核对一下 CHANGELOG 和开源上手说明？",
+      executionSignals: { touchedFiles: ["README.md", "CHANGELOG.md"], toolKinds: [] },
+    });
+    assert.deepEqual(ossDomains, ["oss_docs"]);
+    assert.deepEqual(formatDomainLabels(ossDomains), ["开源文档"]);
+    assert.ok(buildDomainOverlayBlock(ossDomains).includes("[开源文档审视]"));
+
+    const researchDomains = detectDialogueDomains({
+      initialUserGoal: "对比 VLA 与 SmolVLA 在 LIBERO 数据集上的微调基线和显存预算",
+      aiClosingHook: "已完成消融实验假设和 A100 GPU 算力评估，要不要确定评测指标？",
+    });
+    assert.deepEqual(researchDomains, ["research_plan"]);
+    assert.ok(buildDomainOverlayBlock(researchDomains).includes("[科研方案审视]"));
+
+    const compositeDomains = detectDialogueDomains({
+      initialUserGoal: "用 Remotion 写竖屏视频代码，修一下字幕转场和口播节奏的 bug",
+      aiClosingHook: "已修复 Remotion 渲染 60fps 报错并调优了转场字幕与盲听节奏，要不要跑单测验证？",
+      executionSignals: {
+        touchedFiles: ["src/VideoScene.tsx"],
+        toolKinds: ["修改文件", "执行命令"],
+      },
+    });
+    assert.equal(compositeDomains.length, 2, "复合场景应最多命中 2 个领域");
+    assert.ok(compositeDomains.includes("engineering"), "复合场景应命中 engineering");
+    assert.ok(compositeDomains.includes("media_content"), "复合场景应命中 media_content");
+    const compositeOverlay = buildDomainOverlayBlock(compositeDomains);
+    assert.ok(compositeOverlay.includes("[代码研发审视]"));
+    assert.ok(compositeOverlay.includes("[视频内容审视]"));
+
+    const generalDomains = detectDialogueDomains({
+      initialUserGoal: "明天下午三点开会聊聊下周安排",
+      aiClosingHook: "好的，议程记下了。",
+    });
+    assert.deepEqual(generalDomains, ["general"]);
+    assert.equal(buildDomainOverlayBlock(generalDomains), "");
+
+    // 只读工作区 Git 态势探查（零路径/diff 泄露 + 点号分支名 + 未提交首仓 unborn + 相对路径防护 + 非 git 目录优雅返回 null）
+    const tmpGitDir = fs.mkdtempSync(path.join(os.tmpdir(), "npp-git-"));
+    const tmpUnbornGitDir = fs.mkdtempSync(path.join(os.tmpdir(), "npp-unborn-git-"));
+    const tmpNonGitDir = fs.mkdtempSync(path.join(os.tmpdir(), "npp-nongit-"));
+    try {
+      execFileSync("git", ["-C", tmpGitDir, "init"], { stdio: "ignore", windowsHide: true });
+      execFileSync("git", ["-C", tmpGitDir, "checkout", "-b", "release/v0.6.0"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      execFileSync("git", ["-C", tmpGitDir, "config", "user.email", "test@example.com"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      execFileSync("git", ["-C", tmpGitDir, "config", "user.name", "TestUser"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      const committedFile = path.join(tmpGitDir, "committed.txt");
+      fs.writeFileSync(committedFile, "SECRET_DIFF_COMMITTED_V1\n", "utf8");
+      execFileSync("git", ["-C", tmpGitDir, "add", "committed.txt"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      execFileSync("git", ["-C", tmpGitDir, "commit", "-m", "initial commit"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      // 制造 1 个已修改文件 + 1 个未跟踪文件 -> dirtyCount === 2
+      fs.writeFileSync(committedFile, "SECRET_DIFF_MODIFIED_V2\n", "utf8");
+      const untrackedFile = path.join(tmpGitDir, "secret_untracked_file.mjs");
+      fs.writeFileSync(untrackedFile, "export const secretBody = 123;\n", "utf8");
+
+      const gitState = inspectWorkspaceGitState([untrackedFile]);
+      assert.ok(gitState, "临时 git 仓库应返回有效态势对象");
+      assert.equal(gitState.branch, "release/v0.6.0", "含点号分支名必须完整解析不被截断");
+      assert.equal(gitState.dirtyCount, 2);
+      assert.equal(gitState.ahead, 0);
+      assert.equal(gitState.behind, 0);
+      assert.deepEqual(
+        Object.keys(gitState).sort(),
+        ["ahead", "behind", "branch", "dirtyCount"],
+        "gitState 只允许包含抽象统计字段，严禁附带原始路径或 diff"
+      );
+      const gitLine = formatWorkspaceGitLine(gitState);
+      assert.ok(gitLine.includes("branch=release/v0.6.0"));
+      assert.ok(gitLine.includes("未提交改动 2 个文件"));
+      for (const leaked of [
+        "secret_untracked_file",
+        "committed.txt",
+        "SECRET_DIFF",
+        tmpGitDir,
+      ]) {
+        assert.ok(!JSON.stringify(gitState).includes(leaked), `gitState 不得泄露: ${leaked}`);
+        assert.ok(!gitLine.includes(leaked), `gitLine 不得泄露: ${leaked}`);
+      }
+
+      // unborn 仓库（尚无任何 commit）必须正确解析分支名而非误判为 "No"
+      execFileSync("git", ["-C", tmpUnbornGitDir, "init"], { stdio: "ignore", windowsHide: true });
+      const unbornFile = path.join(tmpUnbornGitDir, "draft.txt");
+      fs.writeFileSync(unbornFile, "hello", "utf8");
+      const unbornState = inspectWorkspaceGitState([unbornFile]);
+      assert.ok(unbornState && unbornState.branch && unbornState.branch !== "No");
+      assert.equal(unbornState.dirtyCount, 1);
+
+      const nonGitFile = path.join(tmpNonGitDir, "plain.txt");
+      fs.writeFileSync(nonGitFile, "hello", "utf8");
+      assert.equal(inspectWorkspaceGitState([nonGitFile]), null, "非 git 目录应优雅返回 null");
+      assert.equal(inspectWorkspaceGitState(["src/core.mjs"]), null, "相对路径不得误解析到服务 cwd");
+      assert.equal(inspectWorkspaceGitState([]), null, "空路径列表应优雅返回 null");
+      assert.equal(
+        inspectWorkspaceGitState([path.join(tmpNonGitDir, "missing", "nope.mjs")]),
+        null,
+        "不存在的路径应优雅返回 null"
+      );
+    } finally {
+      fs.rmSync(tmpGitDir, { recursive: true, force: true });
+      fs.rmSync(tmpUnbornGitDir, { recursive: true, force: true });
+      fs.rmSync(tmpNonGitDir, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(brainDir, { recursive: true, force: true });
   }
@@ -416,7 +552,65 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
       "未改动的 v0.4.1 默认模板应自动升级到 v0.5.0"
     );
 
-    // prefs 持久化读写（含 thinkingLevel、lengthMode、新 6 键默认与旧版 v0.3.x 平滑升级）
+    // PREDICTOR_DATA_DIR 统一目录解析（且单文件环境变量仍具更高优先级）
+    const prevEnv = {
+      PREDICTOR_DATA_DIR: process.env.PREDICTOR_DATA_DIR,
+      PREDICTOR_PERSONA_PATH: process.env.PREDICTOR_PERSONA_PATH,
+      PREDICTOR_PREFS_PATH: process.env.PREDICTOR_PREFS_PATH,
+      PREDICTOR_MEMORY_PATH: process.env.PREDICTOR_MEMORY_PATH,
+    };
+    const unifiedDir = path.join(dataDir, "unified-sync");
+    const overridePersona = path.join(dataDir, "override_persona.md");
+    const overridePrefs = path.join(dataDir, "override_prefs.json");
+    const overrideMemory = path.join(dataDir, "override_memory.jsonl");
+    try {
+      process.env.PREDICTOR_DATA_DIR = unifiedDir;
+      delete process.env.PREDICTOR_PERSONA_PATH;
+      delete process.env.PREDICTOR_PREFS_PATH;
+      delete process.env.PREDICTOR_MEMORY_PATH;
+
+      assert.equal(
+        resolvePersonaPaths({ personaArg: path.join(dataDir, "cli_persona.md") }).personaPath,
+        path.join(unifiedDir, "persona_prompt.md"),
+        "PREDICTOR_DATA_DIR 应统一解析 persona_prompt.md"
+      );
+      assert.equal(
+        resolvePrefsPath({ prefsArg: path.join(dataDir, "cli_prefs.json") }),
+        path.join(unifiedDir, "ui_prefs.json"),
+        "PREDICTOR_DATA_DIR 应统一解析 ui_prefs.json"
+      );
+      assert.equal(
+        resolveMemoryPath({ memoryArg: path.join(dataDir, "cli_memory.jsonl") }),
+        path.join(unifiedDir, "style_memory.jsonl"),
+        "PREDICTOR_DATA_DIR 应统一解析 style_memory.jsonl"
+      );
+
+      process.env.PREDICTOR_PERSONA_PATH = overridePersona;
+      process.env.PREDICTOR_PREFS_PATH = overridePrefs;
+      process.env.PREDICTOR_MEMORY_PATH = overrideMemory;
+      assert.equal(
+        resolvePersonaPaths().personaPath,
+        path.resolve(overridePersona),
+        "PREDICTOR_PERSONA_PATH 单文件覆写必须高于 PREDICTOR_DATA_DIR"
+      );
+      assert.equal(
+        resolvePrefsPath(),
+        path.resolve(overridePrefs),
+        "PREDICTOR_PREFS_PATH 单文件覆写必须高于 PREDICTOR_DATA_DIR"
+      );
+      assert.equal(
+        resolveMemoryPath(),
+        path.resolve(overrideMemory),
+        "PREDICTOR_MEMORY_PATH 单文件覆写必须高于 PREDICTOR_DATA_DIR"
+      );
+    } finally {
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+
+    // prefs 持久化读写（含 thinkingLevel、lengthMode、dualTrack、新 6 键默认与旧版 v0.3.x 平滑升级）
     const defPrefs = loadUiPrefs(prefsPath);
     assert.equal(defPrefs.quickPhrases.length, 6);
     assert.equal(defPrefs.quickPhrases[0].label, "确认开工");
@@ -424,6 +618,10 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
     assert.equal(defPrefs.model, "gemini-4-hydrogen");
     assert.equal(defPrefs.thinkingLevel, "medium");
     assert.equal(defPrefs.lengthMode, "adaptive");
+    assert.equal(defPrefs.dualTrack, true);
+    assert.equal(supportsDualTrack("gemini-4-hydrogen"), true);
+    assert.equal(supportsDualTrack(FAST_TRACK_MODEL), false);
+    assert.equal(supportsDualTrack("gemini-3.1-flash-lite"), false);
 
     const legacyPrefsPath = path.join(dataDir, "legacy_prefs.json");
     const exactLegacyQuickPhrases = [
@@ -536,15 +734,18 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
       model: "gemini-4-neon",
       thinkingLevel: "high",
       lengthMode: "deep",
+      dualTrack: false,
       quickPhrases: [{ label: "跑单测", text: "跑一下单元测试并贴输出。" }],
     });
     assert.equal(savedPrefs.model, "gemini-4-neon");
     assert.equal(savedPrefs.thinkingLevel, "high");
     assert.equal(savedPrefs.lengthMode, "deep");
+    assert.equal(savedPrefs.dualTrack, false);
     assert.equal(savedPrefs.quickPhrases[0].label, "跑单测");
     assert.equal(loadUiPrefs(prefsPath).model, "gemini-4-neon");
     assert.equal(loadUiPrefs(prefsPath).thinkingLevel, "high");
     assert.equal(loadUiPrefs(prefsPath).lengthMode, "deep");
+    assert.equal(loadUiPrefs(prefsPath).dualTrack, false);
 
     // 强模型优先级联：4-neon (interactions 429) -> 4-hydrogen (generateContent 200, 过滤 thought part)
     let callCount = 0;
@@ -875,6 +1076,231 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
     });
     assert.ok(recalled[0].userReply.includes("AI味太浓"));
 
+    // v0.6.0 记忆钉选/取消钉选（超 60 条淘汰保护 + 12 条上限护栏）、删除、列表排序与中文同义词混合召回
+    const pinMemPath = path.join(dataDir, "pin_memory.jsonl");
+    const goldenRec = recordStyleMemory(pinMemPath, {
+      conversationId: FIXTURE_IDS.mainReady,
+      stepIndex: 1,
+      outcome: "self_written",
+      aiHook: "架构已调整完，是否继续？",
+      userReply: "黄金样本：先复现根因并贴出实测日志，再决定怎么改。",
+      domains: ["engineering"],
+    });
+    assert.equal(goldenRec.recorded, true);
+    const pinFirst = togglePinStyleMemory(pinMemPath, goldenRec.entry.id);
+    assert.equal(pinFirst.ok, true);
+    assert.equal(pinFirst.pinned, true);
+
+    const regularIds = [];
+    for (let idx = 2; idx <= 66; idx++) {
+      const r = recordStyleMemory(pinMemPath, {
+        conversationId: FIXTURE_IDS.mainReady,
+        stepIndex: idx,
+        outcome: "exact_hit",
+        aiHook: `阶段 ${idx} 完成，是否推进？`,
+        userReply: `常规历史指令 #${idx}，按最小方案推进当前阶段。`,
+        domains: ["engineering"],
+      });
+      regularIds.push(r.entry.id);
+    }
+    const afterPrune = loadStyleMemory(pinMemPath);
+    assert.equal(afterPrune.length, MAX_MEMORY_ENTRIES, "总记忆条数应裁剪为 60 条");
+    assert.ok(
+      afterPrune.some((e) => e.id === goldenRec.entry.id && e.pinned === true),
+      "钉选的黄金样本即使最老也必须在 >60 条滚动淘汰中存活"
+    );
+
+    const listedBeforeMax = listStyleMemoryEntries(pinMemPath, 25);
+    assert.equal(listedBeforeMax[0].id, goldenRec.entry.id, "listStyleMemoryEntries 必须将钉选条目置顶");
+    assert.equal(listedBeforeMax[0].pinned, true);
+    assert.ok(
+      listedBeforeMax[1].userReply.includes("#66") && listedBeforeMax[2].userReply.includes("#65"),
+      "非钉选条目必须按最新倒序排列"
+    );
+
+    // 钉选满 12 条上限测试
+    const liveRegular = afterPrune.filter((e) => !e.pinned);
+    for (let k = 0; k < MAX_PINNED_ENTRIES - 1; k++) {
+      const pRes = togglePinStyleMemory(pinMemPath, liveRegular[k].id);
+      assert.equal(pRes.ok, true);
+      assert.equal(pRes.pinned, true);
+    }
+    assert.equal(computeMemoryStats(pinMemPath).pinnedCount, MAX_PINNED_ENTRIES);
+    const pinOverLimit = togglePinStyleMemory(
+      pinMemPath,
+      liveRegular[MAX_PINNED_ENTRIES - 1].id
+    );
+    assert.equal(pinOverLimit.ok, false, "超过 12 条钉选上限必须被拒绝");
+    assert.ok(pinOverLimit.error.includes(`最多钉选 ${MAX_PINNED_ENTRIES} 条`));
+
+    // 取消钉选后恢复可钉选 + deleteStyleMemory 删除生效
+    const unpinRes = togglePinStyleMemory(pinMemPath, goldenRec.entry.id);
+    assert.equal(unpinRes.ok, true);
+    assert.equal(unpinRes.pinned, false);
+    assert.equal(computeMemoryStats(pinMemPath).pinnedCount, MAX_PINNED_ENTRIES - 1);
+    const repinRes = togglePinStyleMemory(
+      pinMemPath,
+      liveRegular[MAX_PINNED_ENTRIES - 1].id
+    );
+    assert.equal(repinRes.ok, true);
+    assert.equal(repinRes.pinned, true);
+
+    const delOk = deleteStyleMemory(pinMemPath, goldenRec.entry.id);
+    assert.equal(delOk.ok, true);
+    assert.equal(loadStyleMemory(pinMemPath).length, MAX_MEMORY_ENTRIES - 1);
+    assert.equal(
+      loadStyleMemory(pinMemPath).some((e) => e.id === goldenRec.entry.id),
+      false
+    );
+    assert.equal(deleteStyleMemory(pinMemPath, "nonexistent_id").ok, false);
+
+    // 连续 recordStyleMemory({ pinned: true }) 超过 12 条时，裁剪必须降级旧钉选保证 pinnedCount <= 12
+    const overPinMemPath = path.join(dataDir, "over_pin_memory.jsonl");
+    for (let p = 1; p <= MAX_PINNED_ENTRIES + 3; p++) {
+      recordStyleMemory(overPinMemPath, {
+        conversationId: FIXTURE_IDS.mainReady,
+        stepIndex: 100 + p,
+        outcome: "self_written",
+        aiHook: `轮次 ${p} 完成`,
+        userReply: `直接写入的钉选黄金样本 #${p}，保持边界清晰。`,
+        pinned: true,
+      });
+    }
+    assert.equal(
+      computeMemoryStats(overPinMemPath).pinnedCount,
+      MAX_PINNED_ENTRIES,
+      "即使多次 recordStyleMemory({ pinned: true })，pinnedCount 也不得超过 12"
+    );
+
+    // 中文概念同义词混合召回：“别堆术语”与带空格的“AI 味 / 说人话”零 2-gram 重合但必须精准召回
+    const synMemPath = path.join(dataDir, "synonym_memory.jsonl");
+    recordStyleMemory(synMemPath, {
+      conversationId: FIXTURE_IDS.mainReady,
+      stepIndex: 1,
+      outcome: "self_written",
+      aiHook: "这一段我整理好了。",
+      userReply: "AI 味太重，说人话重写一版。",
+      domains: ["oss_docs"],
+    });
+    recordStyleMemory(synMemPath, {
+      conversationId: FIXTURE_IDS.mainReady,
+      stepIndex: 2,
+      outcome: "self_written",
+      aiHook: "这一段我整理好了。",
+      userReply: "直接提交分支准备发版。",
+      domains: ["engineering"],
+    });
+    recordStyleMemory(synMemPath, {
+      conversationId: FIXTURE_IDS.mainReady,
+      stepIndex: 3,
+      outcome: "self_written",
+      aiHook: "这一段我整理好了。",
+      userReply: "确认按推荐直接开工。",
+      domains: ["engineering"],
+    });
+    const synRecalled = retrieveRelevantMemory(synMemPath, {
+      aiHook: "这是详细说明。",
+      currentContext: "别堆术语，通俗直白一点",
+      limit: 2,
+    });
+    assert.ok(
+      synRecalled[0].userReply.includes("说人话") && synRecalled[0].userReply.includes("AI 味"),
+      `中文同义词混合召回应命中“说人话/AI 味”，实际命中: ${synRecalled[0]?.userReply}`
+    );
+
+    // track="fast" 快速轨强制使用 FAST_TRACK_MODEL (gemini-3.5-flash-lite) + minimal 思考，并注入 <domain_focus>
+    const fastDomainConvId = "66666666-6666-4666-8666-666666666666";
+    const fastDomainPath = getTranscriptPath(fastDomainConvId, brainDir);
+    fs.mkdirSync(path.dirname(fastDomainPath), { recursive: true });
+    fs.writeFileSync(
+      fastDomainPath,
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          content: "<USER_REQUEST>\n用 Remotion 写竖屏视频代码，修一下字幕转场和口播节奏的 bug\n</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          content: "正在修复",
+          tool_calls: [
+            { name: "edit_file", args: { Path: "/workspace/src/VideoScene.tsx" } },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          content: "已修复 Remotion 渲染 60fps 报错并调优了转场字幕与盲听节奏，要不要跑单测验证？",
+        }),
+      ].join("\n"),
+      "utf8"
+    );
+    let fastTransportMeta = null;
+    let fastPromptSeen = "";
+    const fastRes = await predictNextSentences({
+      conversationId: fastDomainConvId,
+      brainDir,
+      personaPath: userPersonaPath,
+      defaultPersonaPath: templatePath,
+      model: "gemini-4-hydrogen",
+      thinkingLevel: "high",
+      track: "fast",
+      customTransport: async (_endpoint, body, usedModel, meta = {}) => {
+        fastTransportMeta = {
+          usedModel,
+          api: meta.api,
+          thinkingLevel:
+            body?.generation_config?.thinking_level ||
+            body?.generationConfig?.thinkingConfig?.thinkingLevel ||
+            "",
+        };
+        fastPromptSeen =
+          typeof body?.input === "string"
+            ? body.input
+            : body?.contents?.[0]?.parts?.[0]?.text || "";
+        return {
+          statusCode: 200,
+          body: JSON.stringify({
+            steps: [
+              {
+                type: "model_output",
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      scene: "verify_or_probe",
+                      candidates: [
+                        { tag: "跑单测", text: "跑一遍 Remotion 渲染单测并把真实日志贴出来。" },
+                        { tag: "审盲听", text: "导出 10 秒竖屏片段，我先盲听核对字幕和口播衔接。" },
+                        { tag: "控范围", text: "只动 VideoScene.tsx 这一处转场逻辑，别改全局样式。" },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            ],
+          }),
+        };
+      },
+    });
+    assert.equal(fastTransportMeta.usedModel, FAST_TRACK_MODEL);
+    assert.equal(fastTransportMeta.thinkingLevel, "minimal");
+    assert.equal(fastRes.track, "fast");
+    assert.equal(fastRes.requestedModel, FAST_TRACK_MODEL);
+    assert.equal(fastRes.model, FAST_TRACK_MODEL);
+    assert.equal(fastRes.thinkingLevel, "minimal");
+    assert.equal(fastRes.effectiveThinkingLevel, "minimal");
+    assert.ok(fastPromptSeen.includes("<domain_focus"), "track=fast 必须注入 <domain_focus> 领域提示块");
+    assert.ok(fastRes.domains.includes("engineering"));
+    assert.ok(fastRes.domains.includes("media_content"));
+
     // 长口语（>25 字）自动进入 draft_polish 专业润色，且 adaptive/deep 保留多行分点
     let polishPromptSeen = "";
     const polishRes = await predictNextSentences({
@@ -1033,7 +1459,7 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
   }
 });
 
-test("4. 打包后 dist/server.cjs MCP stdio 握手、工具名 <=64 字符、APP_ONLY 无 resourceUri 与 app_save_prefs", async () => {
+test("4. 打包后 dist/server.cjs MCP stdio 握手、工具名 <=64 字符、APP_ONLY 无 resourceUri、dualTrack 与 app_manage_memory", async () => {
   const brainDir = createFixtureBrainDir();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "npp-mcp-data-"));
   const distServer = path.join(PROJECT_ROOT, "dist", "server.cjs");
@@ -1044,7 +1470,7 @@ test("4. 打包后 dist/server.cjs MCP stdio 握手、工具名 <=64 字符、AP
   assert.ok(fs.existsSync(distHtml), "dist/app.html 应已构建");
 
   const client = new Client(
-    { name: "npp-offline-smoke", version: "0.3.0" },
+    { name: "npp-offline-smoke", version: "0.6.0" },
     { capabilities: {} }
   );
   const transport = new StdioClientTransport({
@@ -1061,8 +1487,10 @@ test("4. 打包后 dist/server.cjs MCP stdio 握手、工具名 <=64 字符、AP
       ...process.env,
       ANTIGRAVITY_LS_ADDRESS: "",
       ANTIGRAVITY_CSRF_TOKEN: "",
+      PREDICTOR_DATA_DIR: "",
       PREDICTOR_PERSONA_PATH: "",
       PREDICTOR_PREFS_PATH: "",
+      PREDICTOR_MEMORY_PATH: "",
     },
   });
 
@@ -1085,6 +1513,7 @@ test("4. 打包后 dist/server.cjs MCP stdio 握手、工具名 <=64 字符、AP
       "app_predict_next",
       "app_save_prefs",
       "app_record_feedback",
+      "app_manage_memory",
     ]) {
       const t = toolsRes.tools.find((x) => x.name === appToolName);
       assert.ok(t, `应注册工具 ${appToolName}`);
@@ -1105,6 +1534,8 @@ test("4. 打包后 dist/server.cjs MCP stdio 握手、工具名 <=64 字符、AP
     const openRes = await client.callTool({ name: "open_panel", arguments: {} });
     assert.equal(Boolean(openRes.isError), false);
     assert.equal(openRes.structuredContent?.activeConversationId, FIXTURE_IDS.mainReady);
+    assert.equal(openRes.structuredContent?.dualTrack, true);
+    assert.equal(openRes.structuredContent?.fastTrackModel, FAST_TRACK_MODEL);
     assert.equal(openRes.structuredContent?.prefs?.quickPhrases?.length, 6);
     assert.equal(
       fs.existsSync(path.join(dataDir, "persona_prompt.md")),
@@ -1117,6 +1548,7 @@ test("4. 打包后 dist/server.cjs MCP stdio 握手、工具名 <=64 字符、AP
       arguments: {
         model: "gemini-3.5-flash-lite",
         lengthMode: "deep",
+        dualTrack: false,
         quickPhrases: [
           { label: "继续", text: "继续" },
           { label: "跑全量", text: "跑一下全量测试。" },
@@ -1126,24 +1558,76 @@ test("4. 打包后 dist/server.cjs MCP stdio 握手、工具名 <=64 字符、AP
     assert.equal(Boolean(saveRes.isError), false);
     assert.equal(saveRes.structuredContent?.prefs?.model, "gemini-3.5-flash-lite");
     assert.equal(saveRes.structuredContent?.prefs?.lengthMode, "deep");
+    assert.equal(saveRes.structuredContent?.prefs?.dualTrack, false);
 
-    const fbRes = await client.callTool({
+    const fbRes1 = await client.callTool({
       name: "app_record_feedback",
       arguments: {
         conversationId: FIXTURE_IDS.mainReady,
+        stepIndex: 10,
         outcome: "exact_hit",
         aiHook: "方案就绪，是否开干？",
         userReply: "确认，直接按推荐方案落地并跑测试。",
       },
     });
-    assert.equal(Boolean(fbRes.isError), false);
-    assert.equal(fbRes.structuredContent?.memoryStats?.exactHits, 1);
+    assert.equal(Boolean(fbRes1.isError), false);
+    assert.equal(fbRes1.structuredContent?.memoryStats?.exactHits, 1);
+
+    const fbRes2 = await client.callTool({
+      name: "app_record_feedback",
+      arguments: {
+        conversationId: FIXTURE_IDS.mainReady,
+        stepIndex: 12,
+        outcome: "self_written",
+        aiHook: "文案写完了，请看。",
+        userReply: "太绕了，用人话精简成 3 条要点。",
+      },
+    });
+    assert.equal(Boolean(fbRes2.isError), false);
+
+    const listMemRes = await client.callTool({
+      name: "app_manage_memory",
+      arguments: { action: "list" },
+    });
+    assert.equal(Boolean(listMemRes.isError), false);
+    assert.equal(listMemRes.structuredContent?.kind, "memory_list");
+    assert.equal(listMemRes.structuredContent?.ok, true);
+    const memEntries = listMemRes.structuredContent?.entries || [];
+    assert.equal(memEntries.length, 2);
+    const olderEntry = memEntries.find((e) => e.userReply.includes("推荐方案"));
+    const newerEntry = memEntries.find((e) => e.userReply.includes("精简成 3 条"));
+    assert.ok(olderEntry && newerEntry);
+
+    // 钉选较早条目 -> 必须置顶且 pinnedCount === 1
+    const pinMemRes = await client.callTool({
+      name: "app_manage_memory",
+      arguments: { action: "pin", id: olderEntry.id },
+    });
+    assert.equal(Boolean(pinMemRes.isError), false);
+    assert.equal(pinMemRes.structuredContent?.ok, true);
+    assert.equal(pinMemRes.structuredContent?.entries?.[0]?.id, olderEntry.id);
+    assert.equal(pinMemRes.structuredContent?.entries?.[0]?.pinned, true);
+    assert.equal(pinMemRes.structuredContent?.memoryStats?.pinnedCount, 1);
+
+    // 删除另一条记忆 -> 仅剩已钉选条目
+    const delMemRes = await client.callTool({
+      name: "app_manage_memory",
+      arguments: { action: "delete", id: newerEntry.id },
+    });
+    assert.equal(Boolean(delMemRes.isError), false);
+    assert.equal(delMemRes.structuredContent?.ok, true);
+    assert.equal(delMemRes.structuredContent?.entries?.length, 1);
+    assert.equal(delMemRes.structuredContent?.entries?.[0]?.id, olderEntry.id);
+    assert.equal(delMemRes.structuredContent?.memoryStats?.total, 1);
 
     const pollRes = await client.callTool({ name: "app_poll_state", arguments: {} });
+    assert.equal(pollRes.structuredContent?.dualTrack, false);
+    assert.equal(pollRes.structuredContent?.prefs?.dualTrack, false);
     assert.equal(pollRes.structuredContent?.prefs?.model, "gemini-3.5-flash-lite");
     assert.equal(pollRes.structuredContent?.prefs?.lengthMode, "deep");
     assert.equal(pollRes.structuredContent?.prefs?.quickPhrases?.[1]?.label, "跑全量");
     assert.equal(pollRes.structuredContent?.memoryStats?.total, 1);
+    assert.equal(pollRes.structuredContent?.memoryStats?.pinnedCount, 1);
   } finally {
     await client.close();
     fs.rmSync(brainDir, { recursive: true, force: true });

@@ -203,18 +203,193 @@
     }
 
     .memory-badge {
-      display: none;
-      font-size: 10px;
-      padding: 1px 5px;
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      font-family: inherit;
+      font-size: 10.5px;
+      padding: 1px 6px;
       border-radius: 999px;
       border: 1px solid var(--border-primary);
       background: var(--bg-secondary);
       color: var(--text-secondary);
+      cursor: pointer;
       white-space: nowrap;
+      transition: border-color 0.12s, color 0.12s, background 0.12s;
     }
 
-    .memory-badge.visible {
-      display: inline-block;
+    .memory-badge:hover,
+    .memory-badge.open {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .memory-drawer {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      padding: 7px 8px;
+      border-radius: 8px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-secondary);
+      flex-shrink: 0;
+      max-height: 196px;
+      overflow: hidden;
+    }
+
+    .memory-drawer.open {
+      display: flex;
+    }
+
+    .memory-drawer-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--text-secondary);
+      padding-bottom: 4px;
+      border-bottom: 1px solid var(--border-primary);
+      flex-shrink: 0;
+    }
+
+    .dual-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      cursor: pointer;
+      color: var(--text-primary);
+      user-select: none;
+    }
+
+    .dual-toggle input {
+      margin: 0;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    .memory-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      overflow-y: auto;
+      min-height: 0;
+    }
+
+    .memory-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 5px;
+      padding: 4px 6px;
+      border-radius: 6px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-primary);
+      font-size: 11px;
+      line-height: 1.35;
+    }
+
+    .memory-item.pinned {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .memory-item-text {
+      flex: 1;
+      min-width: 0;
+      color: var(--text-primary);
+      overflow: hidden;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      word-break: break-word;
+    }
+
+    .memory-tag {
+      font-size: 9.5px;
+      padding: 0 4px;
+      border-radius: 4px;
+      border: 1px solid var(--border-primary);
+      color: var(--text-secondary);
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+
+    .mem-icon-btn {
+      background: none;
+      border: none;
+      padding: 0 3px;
+      font-size: 11px;
+      color: var(--text-secondary);
+      cursor: pointer;
+      flex-shrink: 0;
+      line-height: 1.3;
+    }
+
+    .mem-icon-btn:hover {
+      color: var(--accent);
+    }
+
+    .mem-icon-btn.del:hover {
+      color: var(--danger);
+    }
+
+    .memory-empty {
+      font-size: 11px;
+      color: var(--text-secondary);
+      padding: 6px 2px;
+      text-align: center;
+    }
+
+    .upgrade-banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 5px 8px;
+      border-radius: 7px;
+      border: 1px solid var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-size: 11px;
+      flex-shrink: 0;
+    }
+
+    .upgrade-banner.visible {
+      display: flex;
+    }
+
+    .upgrade-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .upgrade-btn {
+      padding: 2px 7px;
+      border-radius: 4px;
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: #0b1220;
+      font-family: inherit;
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    html[data-theme="light"] .upgrade-btn {
+      color: #ffffff;
+    }
+
+    .upgrade-dismiss {
+      background: none;
+      border: none;
+      color: var(--accent);
+      font-size: 12px;
+      cursor: pointer;
+      padding: 0 3px;
+      line-height: 1;
     }
 
     .link-btn {
@@ -660,9 +835,29 @@
           <span id="status-text">正在连接宿主…</span>
         </div>
         <div class="status-right">
-          <span id="memory-badge" class="memory-badge" aria-label="本机预测命中率"></span>
+          <button id="memory-badge" class="memory-badge" type="button" aria-label="展开本机记忆与双轨设置">记忆</button>
           <button id="btn-persona" class="link-btn" type="button" title="在侧边栏打开外置个人沟通画像文件">沟通画像</button>
         </div>
+      </div>
+    </div>
+
+    <div id="memory-drawer" class="memory-drawer" aria-label="本机私有记忆与双轨设置">
+      <div class="memory-drawer-bar">
+        <label class="dual-toggle" title="自动预测先用 Flash-Lite 3.5 秒出初稿，后台强模型就绪后无操作静默升级（有交互则锁卡提示）">
+          <input id="chk-dual-track" type="checkbox" checked />
+          <span>⚡ 极速双轨</span>
+        </label>
+        <span id="memory-summary-text"></span>
+        <button id="btn-close-memory" class="link-btn" type="button">收起</button>
+      </div>
+      <div id="memory-list" class="memory-list"></div>
+    </div>
+
+    <div id="upgrade-banner" class="upgrade-banner" role="status">
+      <span id="upgrade-text"></span>
+      <div class="upgrade-actions">
+        <button id="btn-apply-deep" class="upgrade-btn" type="button">切换深度版</button>
+        <button id="btn-dismiss-deep" class="upgrade-dismiss" type="button" title="保留当前极速版">×</button>
       </div>
     </div>
 

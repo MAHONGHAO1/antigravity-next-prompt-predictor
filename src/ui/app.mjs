@@ -100,6 +100,15 @@ const elBtnPersona = document.getElementById("btn-persona");
 const elStatusDot = document.getElementById("status-dot");
 const elStatusText = document.getElementById("status-text");
 const elMemoryBadge = document.getElementById("memory-badge");
+const elMemoryDrawer = document.getElementById("memory-drawer");
+const elChkDualTrack = document.getElementById("chk-dual-track");
+const elMemorySummaryText = document.getElementById("memory-summary-text");
+const elBtnCloseMemory = document.getElementById("btn-close-memory");
+const elMemoryList = document.getElementById("memory-list");
+const elUpgradeBanner = document.getElementById("upgrade-banner");
+const elUpgradeText = document.getElementById("upgrade-text");
+const elBtnApplyDeep = document.getElementById("btn-apply-deep");
+const elBtnDismissDeep = document.getElementById("btn-dismiss-deep");
 const elCandidates = document.getElementById("candidates-area");
 const elInput = document.getElementById("composer-input");
 const elGuardBanner = document.getElementById("guard-banner");
@@ -138,7 +147,10 @@ const state = {
   thinkingLevel: "medium",
   lengthModeOptions: FALLBACK_LENGTH_MODE_OPTIONS,
   lengthMode: "adaptive",
+  dualTrack: true,
   memoryStats: null,
+  memoryDrawerOpen: false,
+  memoryEntries: [],
   quickPhrases: DEFAULT_QUICK_PHRASES.map((p) => ({ ...p })),
   prefsHydrated: false,
   keypadEditorOpen: false,
@@ -150,6 +162,11 @@ const state = {
   draftMode: "",
   lastAiClosingHook: "",
   lastScene: "",
+  lastDomains: [],
+  lastTrack: "",
+  deepInFlight: false,
+  interactionLocked: false,
+  pendingDeepResult: null,
   fallbackNotice: "",
   lastPredictMeta: null,
   lastPredictedReadyKey: "",
@@ -159,6 +176,16 @@ const state = {
   prefsSaveInFlight: false,
   errorText: "",
 };
+
+const FAST_ONLY_MODELS = new Set([
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
+  "gemini-3.1-flash-lite-preview",
+]);
+
+function canUseDualTrackForCurrentModel() {
+  return Boolean(state.dualTrack) && !FAST_ONLY_MODELS.has(state.selectedModel);
+}
 
 let toastTimer = null;
 let pollTimer = null;
@@ -177,6 +204,8 @@ let lastKeypadSig = "";
 let lastCandidatesSig = "";
 let lastGuardSig = "";
 let lastMemoryBadgeSig = "";
+let lastMemoryDrawerSig = "";
+let lastMemoryListSig = "";
 
 function showToast(msg, durationMs = 2400) {
   if (toastTimer) clearTimeout(toastTimer);
@@ -214,11 +243,25 @@ function saveCurrentSessionCache() {
     draftMode: state.draftMode,
     lastAiClosingHook: state.lastAiClosingHook,
     lastScene: state.lastScene,
+    lastDomains: state.lastDomains,
+    lastTrack: state.lastTrack,
     draftText: elInput.value,
   });
 }
 
+function cancelInFlightPrediction() {
+  latestPredictSeq += 1;
+  state.predictInFlight = false;
+  state.deepInFlight = false;
+  inFlightReadyKey = "";
+  state.interactionLocked = false;
+  state.pendingDeepResult = null;
+  renderUpgradeBanner();
+}
+
 function restoreSessionCache(conversationId) {
+  cancelInFlightPrediction();
+
   const cached = conversationId ? sessionCache.get(conversationId) : null;
   if (cached) {
     state.candidates = Array.isArray(cached.candidates)
@@ -237,6 +280,8 @@ function restoreSessionCache(conversationId) {
     state.draftMode = cached.draftMode || "";
     state.lastAiClosingHook = cached.lastAiClosingHook || "";
     state.lastScene = cached.lastScene || "";
+    state.lastDomains = Array.isArray(cached.lastDomains) ? cached.lastDomains : [];
+    state.lastTrack = cached.lastTrack || "";
     elInput.value = typeof cached.draftText === "string" ? cached.draftText : "";
     state.errorText = "";
   } else {
@@ -248,8 +293,31 @@ function restoreSessionCache(conversationId) {
     state.draftMode = "";
     state.lastAiClosingHook = "";
     state.lastScene = "";
+    state.lastDomains = [];
+    state.lastTrack = "";
     elInput.value = "";
     state.errorText = "";
+  }
+}
+
+function markUserInteracted() {
+  if (state.deepInFlight || state.lastTrack === "fast") {
+    state.interactionLocked = true;
+  }
+}
+
+function renderUpgradeBanner() {
+  if (!elUpgradeBanner) return;
+  const pending = state.pendingDeepResult;
+  const visible = Boolean(pending && Array.isArray(pending.candidates) && pending.candidates.length > 0);
+  elUpgradeBanner.classList.toggle("visible", visible);
+  if (visible && elUpgradeText) {
+    const label = pending.modelLabel || pending.model || "强模型";
+    const sec =
+      typeof pending.durationMs === "number" && pending.durationMs > 0
+        ? ` (${(pending.durationMs / 1000).toFixed(1)}s)`
+        : "";
+    elUpgradeText.textContent = `✨ ${label} 深度版已就绪${sec}`;
   }
 }
 
@@ -493,17 +561,140 @@ function renderLengthSelect() {
 function renderMemoryBadge() {
   if (!elMemoryBadge) return;
   const stats = state.memoryStats;
-  const visible = Boolean(stats && stats.recentCount >= 3);
-  const text = visible ? `命中 ${stats.hitRatePct}%` : "";
+  let text = "记忆";
+  if (stats && stats.recentCount >= 3) {
+    text = `记忆 · 命中 ${stats.hitRatePct}%`;
+  } else if (stats && stats.total > 0) {
+    text = `记忆 ${stats.total}`;
+  }
   const title = stats
-    ? `本机私有自学习记忆（共 ${stats.total} 条，近 ${stats.recentCount} 轮：直采 ${stats.exactHits} / 改写 ${stats.editedHits}）`
-    : "";
-  const sig = `${visible ? "1" : "0"}|${text}|${title}`;
+    ? `点击展开记忆与双轨设置（共 ${stats.total} 条 · 钉选 ${stats.pinnedCount || 0} · 近 ${stats.recentCount} 轮直采 ${stats.exactHits} / 改写 ${stats.editedHits}）`
+    : "点击展开本机私有记忆与双轨设置";
+  const sig = `${state.memoryDrawerOpen ? "1" : "0"}|${text}|${title}`;
   if (sig === lastMemoryBadgeSig) return;
   lastMemoryBadgeSig = sig;
-  elMemoryBadge.classList.toggle("visible", visible);
+  elMemoryBadge.classList.toggle("open", state.memoryDrawerOpen);
   elMemoryBadge.textContent = text;
   elMemoryBadge.title = title;
+}
+
+function renderMemoryDrawer() {
+  if (!elMemoryDrawer) return;
+  const open = Boolean(state.memoryDrawerOpen);
+  const dualTrack = Boolean(state.dualTrack);
+  const s = state.memoryStats;
+  const summaryText = s
+    ? `共 ${s.total} 条 · 钉选 ${s.pinnedCount || 0}`
+    : "本地记忆";
+  const entries = Array.isArray(state.memoryEntries) ? state.memoryEntries : [];
+  const entriesSig = open
+    ? JSON.stringify(
+        entries.map((item) => [
+          item.id,
+          Boolean(item.pinned),
+          item.outcome || "",
+          item.aiHook || "",
+          item.userReply || "",
+        ])
+      )
+    : "";
+  const nextSig = JSON.stringify({
+    open,
+    dualTrack,
+    summaryText: open ? summaryText : "",
+    entriesSig,
+  });
+  if (nextSig === lastMemoryDrawerSig) return;
+  lastMemoryDrawerSig = nextSig;
+
+  elMemoryDrawer.classList.toggle("open", open);
+  if (elChkDualTrack && elChkDualTrack.checked !== dualTrack) {
+    elChkDualTrack.checked = dualTrack;
+  }
+  if (!open) return;
+
+  if (elMemorySummaryText && elMemorySummaryText.textContent !== summaryText) {
+    elMemorySummaryText.textContent = summaryText;
+  }
+
+  if (!elMemoryList || entriesSig === lastMemoryListSig) return;
+  lastMemoryListSig = entriesSig;
+
+  if (entries.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "memory-empty";
+    empty.textContent = "暂无记录：发几轮消息后会自动沉淀，支持钉选黄金样本或删除噪音。";
+    elMemoryList.replaceChildren(empty);
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+  for (const item of entries) {
+    const row = document.createElement("div");
+    row.className = item.pinned ? "memory-item pinned" : "memory-item";
+    row.dataset.id = item.id;
+
+    const pinBtn = document.createElement("button");
+    pinBtn.type = "button";
+    pinBtn.className = "mem-icon-btn pin";
+    pinBtn.textContent = item.pinned ? "📌" : "☆";
+    pinBtn.title = item.pinned ? "取消钉选" : "钉选为黄金样本（永不被淘汰、高权重召回）";
+    pinBtn.addEventListener("click", () => {
+      void manageMemory("pin", item.id);
+    });
+
+    const txt = document.createElement("div");
+    txt.className = "memory-item-text";
+    txt.textContent = item.userReply;
+    txt.title = item.aiHook
+      ? `AI结尾：${item.aiHook}\n我发了：${item.userReply}`
+      : item.userReply;
+
+    const tag = document.createElement("span");
+    tag.className = "memory-tag";
+    tag.textContent = item.pinned
+      ? "黄金"
+      : item.outcome === "exact_hit"
+        ? "直采"
+        : item.outcome === "edited_hit"
+          ? "改写"
+          : "亲写";
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "mem-icon-btn del";
+    delBtn.textContent = "✕";
+    delBtn.title = "忘掉这条噪音记忆";
+    delBtn.addEventListener("click", () => {
+      void manageMemory("delete", item.id);
+    });
+
+    row.append(pinBtn, txt, tag, delBtn);
+    fragment.appendChild(row);
+  }
+  elMemoryList.replaceChildren(fragment);
+}
+
+async function manageMemory(action, id = "") {
+  if (!state.connected || !state.hasServerToolsCap) return;
+  try {
+    const res = await app.callServerTool({
+      name: "app_manage_memory",
+      arguments: id ? { action, id } : { action },
+    });
+    const sc = res?.structuredContent;
+    if (!res?.isError && sc) {
+      if (Array.isArray(sc.entries)) state.memoryEntries = sc.entries;
+      if (sc.memoryStats) state.memoryStats = sc.memoryStats;
+      if (sc.error) showToast(sc.error);
+      else if (action === "pin") showToast("已更新黄金样本钉选");
+      else if (action === "delete") showToast("已删除该条记忆");
+      renderMemoryBadge();
+      renderMemoryDrawer();
+    }
+  } catch (err) {
+    showToast(`记忆操作失败：${err?.message || String(err)}`);
+  }
 }
 
 function renderSessionSelect() {
@@ -636,9 +827,11 @@ function renderStatus() {
     }
     const modelSuffix = state.fallbackNotice
       ? ` · ${state.fallbackNotice}`
-      : state.lastPredictMeta?.modelLabel
-        ? ` · ${state.lastPredictMeta.modelLabel}`
-        : "";
+      : state.deepInFlight && state.lastTrack === "fast"
+        ? " · 极速初稿(深思中…)"
+        : state.lastPredictMeta?.modelLabel
+          ? ` · ${state.lastPredictMeta.modelLabel}`
+          : "";
     nextText = `${baseTag} · ${modeTag}${modelSuffix}`;
   }
 
@@ -649,12 +842,21 @@ function renderStatus() {
       : typeof m.durationMs === "number"
         ? `${(m.durationMs / 1000).toFixed(1)}s`
         : "";
+    const domainPart =
+      Array.isArray(m.domainLabels) && m.domainLabels.length > 0
+        ? `领域:${m.domainLabels.join("+")}`
+        : "";
+    const gitPart = m.gitState?.branch
+      ? `git:${m.gitState.branch}(${m.gitState.dirtyCount || 0}改)`
+      : "";
     const parts = [
       m.model || m.modelLabel,
       m.apiUsed || "",
       m.effectiveThinkingLevel ? `thinking:${m.effectiveThinkingLevel}` : "",
       m.lengthMode ? `len:${m.lengthMode}` : "",
-      m.memoryUsedCount > 0 ? `记忆参考:${m.memoryUsedCount}条` : "",
+      domainPart,
+      gitPart,
+      m.memoryUsedCount > 0 ? `记忆:${m.memoryUsedCount}条` : "",
       timing,
     ].filter(Boolean);
     nextTitle = parts.join(" · ");
@@ -926,6 +1128,7 @@ async function savePrefsToServer(partial) {
       if (prefs.model) state.selectedModel = prefs.model;
       if (prefs.thinkingLevel) state.thinkingLevel = prefs.thinkingLevel;
       if (prefs.lengthMode) state.lengthMode = prefs.lengthMode;
+      if (typeof prefs.dualTrack === "boolean") state.dualTrack = prefs.dualTrack;
       if (Array.isArray(prefs.quickPhrases)) {
         state.quickPhrases = prefs.quickPhrases;
       }
@@ -967,6 +1170,7 @@ async function saveKeypadEditor() {
 
 function selectCandidate(index, focusInput = true) {
   if (!state.candidates.length) return;
+  if (focusInput) markUserInteracted();
   const count = state.candidates.length;
   const normalized = ((index % count) + count) % count;
   state.activeCandidateIndex = normalized;
@@ -1085,12 +1289,14 @@ function reportSendFeedback(sentText, explicitOutcome = "") {
         userReply: clean,
         predictedTop1: state.candidates[0]?.text || "",
         scene: state.lastScene || "",
+        domains: state.lastDomains || [],
       },
     })
     .then((res) => {
       if (!res?.isError && res?.structuredContent?.memoryStats) {
         state.memoryStats = res.structuredContent.memoryStats;
         renderMemoryBadge();
+        if (state.memoryDrawerOpen) void manageMemory("list");
       }
     })
     .catch(() => {
@@ -1099,10 +1305,88 @@ function reportSendFeedback(sentText, explicitOutcome = "") {
 }
 
 const app = new App(
-  { name: "NextPromptPredictor", version: "0.5.0" },
+  { name: "NextPromptPredictor", version: "0.6.0" },
   {},
   { autoResize: false }
 );
+
+function applyPredictionPayload(sc, { forceRefresh = false, cleanDraft = "", silentUpgrade = false } = {}) {
+  if (sc.memoryStats) {
+    state.memoryStats = sc.memoryStats;
+    renderMemoryBadge();
+  }
+  const targetMatchesActive =
+    (sc.conversationId || null) === (state.activeConversationId || null);
+
+  if (!targetMatchesActive) {
+    if (sc.conversationId) {
+      sessionCache.set(sc.conversationId, {
+        candidates: sc.candidates,
+        basedOnStepIndex: sc.basedOnStepIndex ?? null,
+        activeCandidateIndex: 0,
+        pickedCandidateIndex: 0,
+        isDraftExpand: Boolean(sc.isDraftExpand),
+        draftMode: sc.draftMode || "",
+        lastAiClosingHook: sc.aiClosingHook || "",
+        lastScene: sc.scene || "",
+        lastDomains: Array.isArray(sc.domains) ? sc.domains : [],
+        lastTrack: sc.track || "default",
+        draftText: sc.candidates[0]?.text || "",
+      });
+    }
+    return;
+  }
+
+  const hadEmptyInput = elInput.value.trim().length === 0;
+  const wasMatchingOldCandidate = state.candidates.some(
+    (c) => String(c?.text || "").trim() === elInput.value.trim()
+  );
+  state.candidates = sc.candidates;
+  state.basedOnStepIndex = sc.basedOnStepIndex ?? null;
+  state.isDraftExpand = Boolean(sc.isDraftExpand);
+  state.draftMode = sc.draftMode || "";
+  state.lastAiClosingHook = sc.aiClosingHook || state.lastAiClosingHook;
+  state.lastScene = sc.scene || "";
+  state.lastDomains = Array.isArray(sc.domains) ? sc.domains : [];
+  state.lastTrack = sc.track || "default";
+  const usedLabel = sc.modelLabel || sc.model || "备用模型";
+  state.fallbackNotice = sc.fallbackUsed ? `已切至 ${usedLabel}` : "";
+  state.lastPredictMeta = {
+    model: sc.model || "",
+    modelLabel: usedLabel,
+    apiUsed: sc.apiUsed || "",
+    effectiveThinkingLevel:
+      sc.effectiveThinkingLevel || sc.thinkingLevel || "",
+    lengthMode: sc.lengthMode || state.lengthMode,
+    domainLabels: Array.isArray(sc.domainLabels) ? sc.domainLabels : [],
+    gitState: sc.gitState || null,
+    memoryUsedCount: Number(sc.memoryUsedCount || 0),
+    durationMs: typeof sc.durationMs === "number" ? sc.durationMs : null,
+    fromCache: Boolean(sc.fromCache),
+  };
+  state.errorText = "";
+
+  if (hadEmptyInput || wasMatchingOldCandidate || (forceRefresh && !cleanDraft)) {
+    selectCandidate(0, false);
+  } else {
+    state.activeCandidateIndex = -1;
+    state.pickedCandidateIndex = -1;
+    saveCurrentSessionCache();
+    renderCandidates();
+  }
+
+  if (sc.fallbackUsed) {
+    showToast(`所选模型繁忙或受限，已自动切至 ${usedLabel}`, 3400);
+  } else if (cleanDraft) {
+    showToast(
+      sc.draftMode === "polish" ? "已专业润色为 4 个版本" : "已按草稿扩写 4 条"
+    );
+  } else if (silentUpgrade) {
+    showToast(`已静默升级为 ${usedLabel} 深度版`, 2000);
+  } else if (forceRefresh) {
+    showToast("已换一批候选句");
+  }
+}
 
 async function triggerPrediction({
   conversationId = "",
@@ -1121,7 +1405,7 @@ async function triggerPrediction({
     readyKey &&
     !forceRefresh &&
     !cleanDraft &&
-    state.predictInFlight &&
+    (state.predictInFlight || state.deepInFlight) &&
     inFlightReadyKey === readyKey
   ) {
     return;
@@ -1132,127 +1416,178 @@ async function triggerPrediction({
   if (readyKey) {
     state.lastPredictedReadyKey = readyKey;
   }
+
+  // 仅自动预测（非草稿润色/扩写、非手动换一批）且主选强模型且开启双轨时，并发快慢双轨
+  const useDualTrack =
+    Boolean(readyKey) &&
+    !forceRefresh &&
+    !cleanDraft &&
+    canUseDualTrackForCurrentModel();
+
   state.predictInFlight = true;
+  state.deepInFlight = useDualTrack;
+  state.interactionLocked = false;
+  state.pendingDeepResult = null;
   state.errorText = "";
+  renderUpgradeBanner();
   renderStatus();
   renderCandidates();
   updateComposerControls();
 
-  try {
-    const args = {
-      forceRefresh,
-      model: state.selectedModel,
-      thinkingLevel: state.thinkingLevel,
-      lengthMode: state.lengthMode,
-    };
-    if (cleanConvId) {
-      args.conversationId = cleanConvId;
-    }
-    if (cleanDraft) {
-      args.draftHint = cleanDraft;
-      if (draftMode) args.draftMode = draftMode;
-    }
+  const baseArgs = {
+    forceRefresh,
+    model: state.selectedModel,
+    thinkingLevel: state.thinkingLevel,
+    lengthMode: state.lengthMode,
+  };
+  if (cleanConvId) baseArgs.conversationId = cleanConvId;
+  if (cleanDraft) {
+    baseArgs.draftHint = cleanDraft;
+    if (draftMode) baseArgs.draftMode = draftMode;
+  }
 
-    const result = await app.callServerTool({
-      name: "app_predict_next",
-      arguments: args,
-    });
-
-    // 已有更新的请求发出，丢弃过期响应，防止旧结果覆盖当前模型或会话
-    if (reqSeq !== latestPredictSeq) {
-      return;
-    }
-
-    if (result?.isError) {
-      const errMsg =
-        result?.structuredContent?.error ||
-        result?.content?.[0]?.text ||
-        "预测请求失败";
-      state.errorText = errMsg;
-    } else if (result?.structuredContent?.candidates) {
-      const sc = result.structuredContent;
-      if (sc.memoryStats) {
-        state.memoryStats = sc.memoryStats;
-        renderMemoryBadge();
-      }
-      const targetMatchesActive =
-        (sc.conversationId || null) === (state.activeConversationId || null);
-
-      if (targetMatchesActive) {
-        const hadEmptyInput = elInput.value.trim().length === 0;
-        const wasMatchingOldCandidate = state.candidates.some(
-          (c) => c.text === elInput.value.trim()
-        );
-        state.candidates = sc.candidates;
-        state.basedOnStepIndex = sc.basedOnStepIndex ?? null;
-        state.isDraftExpand = Boolean(sc.isDraftExpand);
-        state.draftMode = sc.draftMode || "";
-        state.lastAiClosingHook = sc.aiClosingHook || state.lastAiClosingHook;
-        state.lastScene = sc.scene || "";
-        const usedLabel = sc.modelLabel || sc.model || "备用模型";
-        state.fallbackNotice = sc.fallbackUsed ? `已切至 ${usedLabel}` : "";
-        state.lastPredictMeta = {
-          model: sc.model || "",
-          modelLabel: usedLabel,
-          apiUsed: sc.apiUsed || "",
-          effectiveThinkingLevel:
-            sc.effectiveThinkingLevel || sc.thinkingLevel || "",
-          lengthMode: sc.lengthMode || state.lengthMode,
-          memoryUsedCount: Number(sc.memoryUsedCount || 0),
-          durationMs:
-            typeof sc.durationMs === "number" ? sc.durationMs : null,
-          fromCache: Boolean(sc.fromCache),
-        };
-        state.errorText = "";
-
-        if (hadEmptyInput || wasMatchingOldCandidate || (forceRefresh && !cleanDraft)) {
-          selectCandidate(0, false);
-        } else {
-          // 保留用户草稿未覆盖输入框时，不假高亮第 1 张卡片，确保按一下 Tab 能精准填入第 1 张
-          state.activeCandidateIndex = -1;
-          state.pickedCandidateIndex = -1;
-          saveCurrentSessionCache();
-          renderCandidates();
+  if (!useDualTrack) {
+    try {
+      const result = await app.callServerTool({
+        name: "app_predict_next",
+        arguments: { ...baseArgs, track: "default" },
+      });
+      if (reqSeq !== latestPredictSeq) return;
+      const sameConv =
+        (result?.structuredContent?.conversationId || cleanConvId || null) ===
+        (state.activeConversationId || null);
+      if (result?.isError) {
+        if (sameConv) {
+          state.errorText =
+            result?.structuredContent?.error ||
+            result?.content?.[0]?.text ||
+            "预测请求失败";
         }
-        if (sc.fallbackUsed) {
-          showToast(`所选模型繁忙或受限，已自动切至 ${usedLabel}`, 3400);
-        } else if (cleanDraft) {
-          showToast(
-            sc.draftMode === "polish"
-              ? "已专业润色为 4 个版本"
-              : "已按草稿扩写 4 条"
-          );
-        } else if (forceRefresh) {
-          showToast("已换一批候选句");
-        }
-      } else if (sc.conversationId) {
-        sessionCache.set(sc.conversationId, {
-          candidates: sc.candidates,
-          basedOnStepIndex: sc.basedOnStepIndex ?? null,
-          activeCandidateIndex: 0,
-          pickedCandidateIndex: 0,
-          isDraftExpand: Boolean(sc.isDraftExpand),
-          draftMode: sc.draftMode || "",
-          lastAiClosingHook: sc.aiClosingHook || "",
-          lastScene: sc.scene || "",
-          draftText: sc.candidates[0]?.text || "",
+      } else if (result?.structuredContent?.candidates) {
+        applyPredictionPayload(result.structuredContent, {
+          forceRefresh,
+          cleanDraft,
         });
       }
+    } catch (err) {
+      if (reqSeq !== latestPredictSeq) return;
+      const sameConv =
+        (cleanConvId || null) === (state.activeConversationId || null);
+      if (sameConv) {
+        state.errorText = `调用预测服务异常：${err?.message || String(err)}`;
+      }
+    } finally {
+      if (reqSeq === latestPredictSeq) {
+        state.predictInFlight = false;
+        state.deepInFlight = false;
+        inFlightReadyKey = "";
+        renderStatus();
+        renderCandidates();
+        updateComposerControls();
+      }
     }
-  } catch (err) {
-    if (reqSeq !== latestPredictSeq) {
-      return;
-    }
-    state.errorText = `调用预测服务异常：${err?.message || String(err)}`;
-  } finally {
-    if (reqSeq === latestPredictSeq) {
+    return;
+  }
+
+  // 并发真双轨：快轨 Flash-Lite 3.5 (~1.5s先出) + 慢轨主选强模型（无交互静默升级，有交互锁卡弹提示条）
+  let fastRendered = false;
+  let deepSettled = false;
+  let fastError = "";
+
+  const fastPromise = app
+    .callServerTool({
+      name: "app_predict_next",
+      arguments: { ...baseArgs, track: "fast" },
+    })
+    .then((res) => {
+      if (reqSeq !== latestPredictSeq || deepSettled) return;
+      if (!res?.isError && res?.structuredContent?.candidates) {
+        fastRendered = true;
+        state.predictInFlight = false;
+        applyPredictionPayload(res.structuredContent, {
+          forceRefresh: false,
+          cleanDraft: "",
+        });
+        renderStatus();
+        renderCandidates();
+        updateComposerControls();
+      } else {
+        fastError =
+          res?.structuredContent?.error || res?.content?.[0]?.text || "";
+      }
+    })
+    .catch((err) => {
+      fastError = err?.message || String(err);
+    });
+
+  const deepPromise = app
+    .callServerTool({
+      name: "app_predict_next",
+      arguments: { ...baseArgs, track: "deep" },
+    })
+    .then((res) => {
+      deepSettled = true;
+      if (reqSeq !== latestPredictSeq) return;
+      state.deepInFlight = false;
       state.predictInFlight = false;
       inFlightReadyKey = "";
+
+      const sameConv =
+        (res?.structuredContent?.conversationId || cleanConvId || null) ===
+        (state.activeConversationId || null);
+
+      if (res?.isError || !res?.structuredContent?.candidates) {
+        if (!fastRendered && sameConv) {
+          state.errorText =
+            res?.structuredContent?.error ||
+            res?.content?.[0]?.text ||
+            fastError ||
+            "预测请求失败";
+        }
+        renderStatus();
+        renderCandidates();
+        updateComposerControls();
+        return;
+      }
+
+      const sc = res.structuredContent;
+      if (sameConv && fastRendered && state.interactionLocked) {
+        // 用户已与侧边栏交互：绝不偷换当前卡片，改为顶部克制提示条
+        state.pendingDeepResult = sc;
+        renderUpgradeBanner();
+        renderStatus();
+        updateComposerControls();
+        return;
+      }
+
+      state.pendingDeepResult = null;
+      renderUpgradeBanner();
+      applyPredictionPayload(sc, {
+        forceRefresh: false,
+        cleanDraft: "",
+        silentUpgrade: Boolean(sameConv && fastRendered),
+      });
       renderStatus();
       renderCandidates();
       updateComposerControls();
-    }
-  }
+    })
+    .catch((err) => {
+      deepSettled = true;
+      if (reqSeq !== latestPredictSeq) return;
+      state.deepInFlight = false;
+      state.predictInFlight = false;
+      inFlightReadyKey = "";
+      const sameConv =
+        (cleanConvId || null) === (state.activeConversationId || null);
+      if (!fastRendered && sameConv) {
+        state.errorText = `调用预测服务异常：${err?.message || String(err)}`;
+      }
+      renderStatus();
+      renderCandidates();
+      updateComposerControls();
+    });
+
+  await Promise.allSettled([fastPromise, deepPromise]);
 }
 
 function applyServerState(sc, isInit = false) {
@@ -1300,6 +1635,9 @@ function applyServerState(sc, isInit = false) {
     ) {
       state.lengthMode = sc.prefs.lengthMode;
     }
+    if (typeof sc.prefs.dualTrack === "boolean") {
+      state.dualTrack = sc.prefs.dualTrack;
+    }
     if (Array.isArray(sc.prefs.quickPhrases) && !state.keypadEditorOpen) {
       state.quickPhrases = sc.prefs.quickPhrases;
     }
@@ -1339,7 +1677,7 @@ function applyServerState(sc, isInit = false) {
     nextActiveId = state.selectedConversationId;
   }
 
-  const convChanged = Boolean(prevConvId && nextActiveId && nextActiveId !== prevConvId);
+  const convChanged = Boolean(prevConvId && nextActiveId !== prevConvId);
   if (convChanged) {
     saveCurrentSessionCache();
   }
@@ -1384,6 +1722,7 @@ function applyServerState(sc, isInit = false) {
   renderThinkingSelect();
   renderLengthSelect();
   renderMemoryBadge();
+  renderMemoryDrawer();
   renderKeypad();
   renderStatus();
   renderCandidates();
@@ -1393,7 +1732,7 @@ function applyServerState(sc, isInit = false) {
     state.activeConversationId &&
     typeof state.latestReadyPlannerStepIndex === "number"
   ) {
-    const readyKey = `${state.activeConversationId}:${state.latestReadyPlannerStepIndex}:${state.selectedModel}:${state.thinkingLevel}:${state.lengthMode}`;
+    const readyKey = `${state.activeConversationId}:${state.latestReadyPlannerStepIndex}:${state.selectedModel}:${state.thinkingLevel}:${state.lengthMode}:${state.dualTrack ? "dt" : "st"}`;
     const cacheUpToDate =
       state.candidates.length > 0 &&
       state.basedOnStepIndex === state.latestReadyPlannerStepIndex &&
@@ -1463,9 +1802,11 @@ async function sendCurrentInput() {
       showToast("宿主拒绝发送，请改用「一键复制」");
     } else {
       reportSendFeedback(text);
+      cancelInFlightPrediction();
       elInput.value = "";
       state.activeCandidateIndex = -1;
       state.pickedCandidateIndex = -1;
+      renderStatus();
       renderCandidates();
       saveCurrentSessionCache();
       showToast("已发送到当前主对话");
@@ -1501,9 +1842,11 @@ async function sendCandidateDirectly(index) {
       await copyText(text, "宿主拒绝发送，已复制该候选");
     } else {
       reportSendFeedback(text, "exact_hit");
+      cancelInFlightPrediction();
       elInput.value = "";
       state.activeCandidateIndex = -1;
       state.pickedCandidateIndex = -1;
+      renderStatus();
       renderCandidates();
       saveCurrentSessionCache();
       showToast(`已直发第 ${index + 1} 条候选`);
@@ -1543,6 +1886,9 @@ async function sendQuickPhrase(phrase) {
     if (res?.isError) {
       await copyText(text, "宿主拒绝发送，已复制常用语");
     } else {
+      cancelInFlightPrediction();
+      renderStatus();
+      renderCandidates();
       showToast(`已直发：「${label}」`);
     }
   } catch {
@@ -1745,7 +2091,66 @@ elBtnPersona.addEventListener("click", async () => {
   }
 });
 
+elCandidates.addEventListener("pointerenter", () => {
+  markUserInteracted();
+});
+
+if (elMemoryBadge) {
+  elMemoryBadge.addEventListener("click", () => {
+    state.memoryDrawerOpen = !state.memoryDrawerOpen;
+    renderMemoryBadge();
+    renderMemoryDrawer();
+    if (state.memoryDrawerOpen) {
+      void manageMemory("list");
+    }
+  });
+}
+
+if (elBtnCloseMemory) {
+  elBtnCloseMemory.addEventListener("click", () => {
+    state.memoryDrawerOpen = false;
+    renderMemoryBadge();
+    renderMemoryDrawer();
+  });
+}
+
+if (elChkDualTrack) {
+  elChkDualTrack.addEventListener("change", async () => {
+    const nextDual = Boolean(elChkDualTrack.checked);
+    state.dualTrack = nextDual;
+    await savePrefsToServer({ dualTrack: nextDual });
+    showToast(nextDual ? "已开启极速双轨 (~1.5s先出)" : "已切换为强模型单轨");
+  });
+}
+
+if (elBtnApplyDeep) {
+  elBtnApplyDeep.addEventListener("click", () => {
+    const pending = state.pendingDeepResult;
+    if (!pending) return;
+    state.pendingDeepResult = null;
+    state.interactionLocked = false;
+    renderUpgradeBanner();
+    applyPredictionPayload(pending, { forceRefresh: false, cleanDraft: "" });
+    renderStatus();
+    renderCandidates();
+    updateComposerControls();
+    showToast(`已切换为 ${pending.modelLabel || pending.model || "深度"}版`);
+  });
+}
+
+if (elBtnDismissDeep) {
+  elBtnDismissDeep.addEventListener("click", () => {
+    state.pendingDeepResult = null;
+    renderUpgradeBanner();
+  });
+}
+
+elInput.addEventListener("focus", () => {
+  markUserInteracted();
+});
+
 elInput.addEventListener("input", () => {
+  markUserInteracted();
   if (!elInput.value.trim()) {
     state.pickedCandidateIndex = -1;
   }

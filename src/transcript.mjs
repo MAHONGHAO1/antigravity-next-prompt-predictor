@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 
 export const MAX_TURNS = 5;
 export const MAX_CHARS_PER_MESSAGE = 1200;
@@ -542,13 +543,30 @@ function classifyToolKind(toolName) {
 export function extractLatestTurnExecutionSignals(steps) {
   const touchedFiles = [];
   const seenFiles = new Set();
+  const rawPathsForGitOnly = [];
+  const allRawPaths = [];
   const toolKinds = [];
   const seenKinds = new Set();
   let hadToolError = false;
   let hasPendingSteps = false;
 
+  const makeSignalsResult = () => {
+    const result = {
+      touchedFiles,
+      toolKinds,
+      hadToolError,
+      hasPendingSteps,
+    };
+    Object.defineProperty(result, "_rawPathsForGitOnly", {
+      value: rawPathsForGitOnly,
+      enumerable: false,
+      configurable: true,
+    });
+    return result;
+  };
+
   if (!Array.isArray(steps) || steps.length === 0) {
-    return { touchedFiles, toolKinds, hadToolError, hasPendingSteps };
+    return makeSignalsResult();
   }
 
   let lastUserIdx = -1;
@@ -591,15 +609,17 @@ export function extractLatestTurnExecutionSignals(steps) {
           );
         }
         for (const [k, v] of Object.entries(args)) {
-          if (
-            typeof v === "string" &&
-            PATH_KEYS.has(k.toLowerCase()) &&
-            touchedFiles.length < 6
-          ) {
-            const safe = sanitizeSafeRelativePath(v);
-            if (safe && !seenFiles.has(safe)) {
-              seenFiles.add(safe);
-              touchedFiles.push(safe);
+          if (typeof v === "string" && PATH_KEYS.has(k.toLowerCase())) {
+            const trimmedPath = v.trim();
+            if (trimmedPath && !/^https?:\/\//i.test(trimmedPath)) {
+              allRawPaths.push(trimmedPath);
+            }
+            if (touchedFiles.length < 6) {
+              const safe = sanitizeSafeRelativePath(v);
+              if (safe && !seenFiles.has(safe)) {
+                seenFiles.add(safe);
+                touchedFiles.push(safe);
+              }
             }
           }
         }
@@ -607,7 +627,22 @@ export function extractLatestTurnExecutionSignals(steps) {
     }
   }
 
-  return { touchedFiles, toolKinds, hadToolError, hasPendingSteps };
+  const seenDirs = new Set();
+  for (let i = allRawPaths.length - 1; i >= 0; i--) {
+    const rawPath = allRawPaths[i];
+    const normalizedDir = path.dirname(rawPath).replace(/\\/g, "/");
+    const dirKey = (
+      normalizedDir.length > 1
+        ? normalizedDir.replace(/\/+$/, "")
+        : normalizedDir
+    ).toLowerCase();
+    if (seenDirs.has(dirKey)) continue;
+    seenDirs.add(dirKey);
+    rawPathsForGitOnly.push(rawPath);
+    if (rawPathsForGitOnly.length >= 8) break;
+  }
+
+  return makeSignalsResult();
 }
 
 /**

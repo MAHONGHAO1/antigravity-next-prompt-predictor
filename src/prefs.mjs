@@ -3,6 +3,7 @@ import path from "node:path";
 import {
   DEFAULT_PLUGIN_DATA_PERSONA_PATH,
   PROJECT_ROOT,
+  resolveDataDirEnv,
 } from "./persona.mjs";
 import {
   DEFAULT_LENGTH_MODE,
@@ -80,12 +81,17 @@ const VALID_LENGTH_IDS = new Set(LENGTH_MODE_OPTIONS.map((m) => m.id));
 const MODEL_ID_RE = /^[a-z0-9][a-z0-9._-]{1,64}$/i;
 
 /**
- * 解析持久化偏好文件路径（${PLUGIN_DATA}/ui_prefs.json）
+ * 解析持久化偏好文件路径（PREDICTOR_PREFS_PATH > PREDICTOR_DATA_DIR/ui_prefs.json > CLI --prefs > ${PLUGIN_DATA}/ui_prefs.json）
  */
 export function resolvePrefsPath({ prefsArg = "", personaPath = "" } = {}) {
   const envOverride = (process.env.PREDICTOR_PREFS_PATH || "").trim();
   if (envOverride) {
     return path.resolve(envOverride);
+  }
+
+  const dataDir = resolveDataDirEnv();
+  if (dataDir) {
+    return path.join(dataDir, "ui_prefs.json");
   }
 
   const trimmedArg = String(prefsArg || "").trim();
@@ -162,6 +168,7 @@ export function loadUiPrefs(prefsPath = DEFAULT_UI_PREFS_PATH) {
     model: GEMINI_MODEL,
     thinkingLevel: DEFAULT_THINKING_LEVEL,
     lengthMode: DEFAULT_LENGTH_MODE,
+    dualTrack: true,
     quickPhrases: DEFAULT_QUICK_PHRASES.map((p) => ({ ...p })),
   };
 
@@ -198,6 +205,8 @@ export function loadUiPrefs(prefsPath = DEFAULT_UI_PREFS_PATH) {
       model,
       thinkingLevel: normalizeThinkingLevel(parsed.thinkingLevel),
       lengthMode: normalizeLengthModePref(parsed.lengthMode),
+      dualTrack:
+        typeof parsed.dualTrack === "boolean" ? parsed.dualTrack : true,
       quickPhrases,
     };
   } catch {
@@ -224,6 +233,10 @@ export function saveUiPrefs(prefsPath = DEFAULT_UI_PREFS_PATH, partial = {}) {
       partial.lengthMode.trim()
         ? normalizeLengthModePref(partial.lengthMode)
         : current.lengthMode,
+    dualTrack:
+      partial && typeof partial.dualTrack === "boolean"
+        ? partial.dualTrack
+        : current.dualTrack,
     quickPhrases:
       partial && Array.isArray(partial.quickPhrases)
         ? normalizeQuickPhrases(partial.quickPhrases)

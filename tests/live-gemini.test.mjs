@@ -7,11 +7,12 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
   DEFAULT_BRAIN_DIR,
+  FAST_TRACK_MODEL,
   GEMINI_MODEL,
   resolveGeminiApiKey,
 } from "../src/core.mjs";
 
-test("live: 已安装插件真实读取本地 brain 并调用 Gemini 4 Hydrogen (Interactions API) 生成 3~4 条候选句", async (t) => {
+test("live: v0.6.0 已安装插件真实读取本地 brain 并对比 track=fast (Flash-Lite 3.5) 与 track=deep (强推理模型) 耗时与候选质量", async (t) => {
   const apiKey = resolveGeminiApiKey();
   if (!apiKey) {
     t.skip("未检测到 GEMINI_API_KEY，跳过线上联调测试");
@@ -44,7 +45,7 @@ test("live: 已安装插件真实读取本地 brain 并调用 Gemini 4 Hydrogen 
   assert.ok(fs.existsSync(installedServer), "请先运行 npm run install:plugin");
 
   const client = new Client(
-    { name: "npp-live-smoke", version: "0.5.0" },
+    { name: "npp-live-smoke", version: "0.6.0" },
     { capabilities: {} }
   );
   const transport = new StdioClientTransport({
@@ -69,31 +70,82 @@ test("live: 已安装插件真实读取本地 brain 并调用 Gemini 4 Hydrogen 
       convs.find((c) => typeof c.lastCompletedPlannerStepIndex === "number") ||
       convs[0];
 
-    const predRes = await client.callTool({
+    // 1) Fast track (Flash-Lite 3.5 + minimal thinking)
+    const fastStart = Date.now();
+    const fastRes = await client.callTool({
       name: "app_predict_next",
-      arguments: { conversationId: targetConv.id, forceRefresh: false },
+      arguments: {
+        conversationId: targetConv.id,
+        track: "fast",
+        forceRefresh: true,
+      },
     });
+    const fastWallMs = Date.now() - fastStart;
     assert.equal(
-      Boolean(predRes.isError),
+      Boolean(fastRes.isError),
       false,
-      `线上预测报错: ${JSON.stringify(predRes.structuredContent)}`
+      `线上 fast 轨预测报错: ${JSON.stringify(fastRes.structuredContent)}`
     );
+    const fastPred = fastRes.structuredContent;
+    assert.equal(fastPred.track, "fast");
+    assert.equal(fastPred.requestedModel, FAST_TRACK_MODEL);
+    assert.ok(fastPred.candidates.length >= 3 && fastPred.candidates.length <= 4);
+    assert.ok(!JSON.stringify(fastRes).includes(apiKey), "fast 轨严禁泄漏 API Key");
 
-    const pred = predRes.structuredContent;
-    assert.ok(typeof pred.model === "string" && pred.model.length > 0);
-    assert.ok(pred.candidates.length >= 3 && pred.candidates.length <= 4);
-    assert.ok(!JSON.stringify(predRes).includes(apiKey), "严禁泄漏 API Key");
+    // 2) Deep track (用户配置的强推理模型，默认 Gemini 4 Hydrogen)
+    const deepStart = Date.now();
+    const deepRes = await client.callTool({
+      name: "app_predict_next",
+      arguments: {
+        conversationId: targetConv.id,
+        track: "deep",
+        forceRefresh: true,
+      },
+    });
+    const deepWallMs = Date.now() - deepStart;
+    assert.equal(
+      Boolean(deepRes.isError),
+      false,
+      `线上 deep 轨预测报错: ${JSON.stringify(deepRes.structuredContent)}`
+    );
+    const deepPred = deepRes.structuredContent;
+    assert.equal(deepPred.track, "deep");
+    assert.ok(typeof deepPred.model === "string" && deepPred.model.length > 0);
+    assert.ok(deepPred.candidates.length >= 3 && deepPred.candidates.length <= 4);
+    assert.ok(!JSON.stringify(deepRes).includes(apiKey), "deep 轨严禁泄漏 API Key");
 
+    // 3) 验证同轨缓存命中
     const cachedRes = await client.callTool({
       name: "app_predict_next",
-      arguments: { conversationId: targetConv.id, forceRefresh: false },
+      arguments: {
+        conversationId: targetConv.id,
+        track: "deep",
+        forceRefresh: false,
+      },
     });
     assert.equal(cachedRes.structuredContent?.fromCache, true);
 
+    const fastMs = typeof fastPred.durationMs === "number" ? fastPred.durationMs : fastWallMs;
+    const deepMs = typeof deepPred.durationMs === "number" ? deepPred.durationMs : deepWallMs;
+    const domainTag = Array.isArray(deepPred.domainLabels) && deepPred.domainLabels.length
+      ? deepPred.domainLabels.join("+")
+      : "通用";
+    const gitTag = deepPred.gitState?.branch
+      ? `git=${deepPred.gitState.branch}(${deepPred.gitState.dirtyCount || 0}改)`
+      : "git=无";
+
     console.log(
-      `[live] 实测通过: "${targetConv.title}" (step #${pred.basedOnStepIndex}, ${pred.turnCountUsed} 轮, api=${pred.apiUsed || "generateContent"}, thinking=${pred.thinkingLevel || "medium"}, requested=${pred.requestedModel || pred.model}, used=${pred.model}, fallback=${Boolean(pred.fallbackUsed)}${pred.fallbackReason ? `:${pred.fallbackReason}` : ""})`
+      `[live v0.6.0] 实测通过: "${targetConv.title}" (step #${deepPred.basedOnStepIndex}, ${deepPred.turnCountUsed} 轮, 领域=${domainTag}, ${gitTag}, defaultModel=${GEMINI_MODEL})`
     );
-    for (const c of pred.candidates) {
+    console.log(
+      `[live v0.6.0] 延迟对比: fast=${fastMs}ms (wall ${fastWallMs}ms, used=${fastPred.model}, api=${fastPred.apiUsed}, thinking=${fastPred.effectiveThinkingLevel || fastPred.thinkingLevel}) vs deep=${deepMs}ms (wall ${deepWallMs}ms, requested=${deepPred.requestedModel || deepPred.model}, used=${deepPred.model}, api=${deepPred.apiUsed}, thinking=${deepPred.effectiveThinkingLevel || deepPred.thinkingLevel}, fallback=${Boolean(deepPred.fallbackUsed)}${deepPred.fallbackReason ? `:${deepPred.fallbackReason}` : ""})`
+    );
+    console.log("  --- track=fast (Flash-Lite 3.5) ---");
+    for (const c of fastPred.candidates) {
+      console.log(`  - [${c.label}] (${c.text.length}字) ${c.text}`);
+    }
+    console.log("  --- track=deep (强推理模型) ---");
+    for (const c of deepPred.candidates) {
       console.log(`  - [${c.label}] (${c.text.length}字) ${c.text}`);
     }
   } finally {

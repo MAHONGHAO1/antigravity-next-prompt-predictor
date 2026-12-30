@@ -12,14 +12,17 @@ import {
 import {
   DEFAULT_BRAIN_DIR,
   DEFAULT_TEMPLATE_PERSONA_PATH,
+  FAST_TRACK_MODEL,
   LENGTH_MODE_OPTIONS,
   MODEL_OPTIONS,
   PROJECT_ROOT,
   THINKING_LEVEL_OPTIONS,
   computeMemoryStats,
+  deleteStyleMemory,
   ensurePersonaFile,
   getTranscriptPath,
   inspectTranscriptSummary,
+  listStyleMemoryEntries,
   listTopLevelConversations,
   loadUiPrefs,
   predictNextSentences,
@@ -30,6 +33,7 @@ import {
   resolvePersonaPaths,
   resolvePrefsPath,
   saveUiPrefs,
+  togglePinStyleMemory,
 } from "./core.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -205,6 +209,8 @@ async function buildPollState(
     thinkingLevelOptions: THINKING_LEVEL_OPTIONS,
     lengthMode: prefs.lengthMode,
     lengthModeOptions: LENGTH_MODE_OPTIONS,
+    dualTrack: prefs.dualTrack,
+    fastTrackModel: FAST_TRACK_MODEL,
     memoryStats,
     prefs,
     personaPath: effectivePersonaPath,
@@ -233,7 +239,7 @@ export function createPredictorServer(customOpts = {}) {
   const server = new Server(
     {
       name: "next-prompt-predictor",
-      version: "0.5.0",
+      version: "0.6.0",
     },
     {
       capabilities: {
@@ -373,6 +379,9 @@ export function createPredictorServer(customOpts = {}) {
               lengthMode: {
                 type: "string",
               },
+              track: {
+                type: "string",
+              },
               draftHint: {
                 type: "string",
               },
@@ -392,9 +401,9 @@ export function createPredictorServer(customOpts = {}) {
         },
         {
           name: "app_save_prefs",
-          title: "保存模型、详略档位与常用语偏好",
+          title: "保存模型、详略档位、双轨与常用语偏好",
           description:
-            "仅供侧边栏前端将模型、思考深度、详略档位与常用语键盘配置持久化到 plugin_data/ui_prefs.json。",
+            "仅供侧边栏前端将模型、思考深度、详略档位、双轨开关与常用语键盘配置持久化到 plugin_data/ui_prefs.json。",
           inputSchema: {
             type: "object",
             properties: {
@@ -406,6 +415,9 @@ export function createPredictorServer(customOpts = {}) {
               },
               lengthMode: {
                 type: "string",
+              },
+              dualTrack: {
+                type: "boolean",
               },
               quickPhrases: {
                 type: "array",
@@ -444,8 +456,39 @@ export function createPredictorServer(customOpts = {}) {
               userReply: { type: "string" },
               predictedTop1: { type: "string" },
               scene: { type: "string" },
+              domains: {
+                type: "array",
+                items: { type: "string" },
+              },
+              pinned: { type: "boolean" },
             },
             required: ["userReply"],
+          },
+          annotations: {
+            readOnlyHint: false,
+          },
+          _meta: {
+            ui: {
+              visibility: ["app"],
+            },
+          },
+        },
+        {
+          name: "app_manage_memory",
+          title: "管理本机私有自学习记忆",
+          description:
+            "仅供侧边栏记忆抽屉列出、钉选黄金样例或删除噪音记忆条目。",
+          inputSchema: {
+            type: "object",
+            properties: {
+              action: {
+                type: "string",
+                enum: ["list", "pin", "delete"],
+              },
+              id: { type: "string" },
+              limit: { type: "number" },
+            },
+            required: ["action"],
           },
           annotations: {
             readOnlyHint: false,
@@ -534,6 +577,8 @@ export function createPredictorServer(customOpts = {}) {
           typeof args.lengthMode === "string" && args.lengthMode.trim()
             ? args.lengthMode.trim()
             : prefs.lengthMode;
+        const requestedTrack =
+          typeof args.track === "string" ? args.track.trim() : "default";
         const draftMode =
           typeof args.draftMode === "string" ? args.draftMode.trim() : "";
         const prediction = await predictNextSentences({
@@ -546,6 +591,7 @@ export function createPredictorServer(customOpts = {}) {
           model: requestedModel,
           thinkingLevel: requestedThinking,
           lengthMode: requestedLengthMode,
+          track: requestedTrack,
           draftHint,
           draftMode,
           quickPhrases: prefs.quickPhrases,
@@ -569,6 +615,8 @@ export function createPredictorServer(customOpts = {}) {
               : undefined,
           lengthMode:
             typeof args.lengthMode === "string" ? args.lengthMode : undefined,
+          dualTrack:
+            typeof args.dualTrack === "boolean" ? args.dualTrack : undefined,
           quickPhrases: Array.isArray(args.quickPhrases)
             ? args.quickPhrases
             : undefined,
@@ -595,6 +643,8 @@ export function createPredictorServer(customOpts = {}) {
           predictedTop1:
             typeof args.predictedTop1 === "string" ? args.predictedTop1 : "",
           scene: typeof args.scene === "string" ? args.scene : "",
+          domains: Array.isArray(args.domains) ? args.domains : [],
+          pinned: Boolean(args.pinned),
         });
         return {
           content: [{ type: "text", text: "recorded" }],
@@ -602,6 +652,49 @@ export function createPredictorServer(customOpts = {}) {
             kind: "feedback_recorded",
             recorded: Boolean(rec.recorded),
             memoryStats: rec.stats,
+          },
+        };
+      }
+
+      if (toolName === "app_manage_memory") {
+        const action = typeof args.action === "string" ? args.action.trim() : "list";
+        const id = typeof args.id === "string" ? args.id.trim() : "";
+        const limit =
+          typeof args.limit === "number" && args.limit > 0
+            ? Math.min(50, Math.floor(args.limit))
+            : 25;
+        if (action === "pin") {
+          const out = togglePinStyleMemory(config.memoryPath, id);
+          return {
+            content: [{ type: "text", text: out.ok ? "pinned" : out.error || "noop" }],
+            structuredContent: {
+              kind: "memory_list",
+              ok: out.ok,
+              error: out.error || "",
+              entries: out.entries,
+              memoryStats: out.stats,
+            },
+          };
+        }
+        if (action === "delete") {
+          const out = deleteStyleMemory(config.memoryPath, id);
+          return {
+            content: [{ type: "text", text: out.ok ? "deleted" : "noop" }],
+            structuredContent: {
+              kind: "memory_list",
+              ok: out.ok,
+              entries: out.entries,
+              memoryStats: out.stats,
+            },
+          };
+        }
+        return {
+          content: [{ type: "text", text: "listed" }],
+          structuredContent: {
+            kind: "memory_list",
+            ok: true,
+            entries: listStyleMemoryEntries(config.memoryPath, limit),
+            memoryStats: computeMemoryStats(config.memoryPath),
           },
         };
       }

@@ -22,8 +22,16 @@ export const DEFAULT_PLUGIN_DATA_PERSONA_PATH = path.join(
 );
 
 /**
+ * 解析统一同步数据目录环境变量 PREDICTOR_DATA_DIR（用于办公室/宿舍双机统一同步画像、偏好与自学习记忆）
+ */
+export function resolveDataDirEnv() {
+  const dir = (process.env.PREDICTOR_DATA_DIR || "").trim();
+  return dir ? path.resolve(dir) : "";
+}
+
+/**
  * 解析个人沟通画像路径与默认模板路径：
- * 优先级：环境变量 PREDICTOR_PERSONA_PATH > CLI --persona 参数（插件模式下为 ${PLUGIN_DATA}/persona_prompt.md）> 默认模板路径
+ * 优先级：环境变量 PREDICTOR_PERSONA_PATH > PREDICTOR_DATA_DIR/persona_prompt.md > CLI --persona 参数 > 默认模板路径
  */
 export function resolvePersonaPaths({
   personaArg = "",
@@ -37,6 +45,14 @@ export function resolvePersonaPaths({
   if (envOverride) {
     return {
       personaPath: path.resolve(envOverride),
+      defaultPersonaPath,
+    };
+  }
+
+  const dataDir = resolveDataDirEnv();
+  if (dataDir) {
+    return {
+      personaPath: path.join(dataDir, "persona_prompt.md"),
       defaultPersonaPath,
     };
   }

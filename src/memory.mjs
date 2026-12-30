@@ -1,8 +1,10 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
   DEFAULT_PLUGIN_DATA_PERSONA_PATH,
   PROJECT_ROOT,
+  resolveDataDirEnv,
 } from "./persona.mjs";
 
 export const DEFAULT_STYLE_MEMORY_PATH = path.join(
@@ -11,11 +13,48 @@ export const DEFAULT_STYLE_MEMORY_PATH = path.join(
 );
 
 export const MAX_MEMORY_ENTRIES = 60;
+export const MAX_PINNED_ENTRIES = 12;
 const EXPLICIT_TO_PASSIVE_MERGE_WINDOW_MS = 30 * 60 * 1000;
 let atomicTmpSeq = 0;
 
+// 高频中英概念同义词表（零外部网络延迟，解决中文同义改写 2-gram 召回盲区）
+const CONCEPT_SYNONYM_GROUPS = [
+  {
+    id: "plain_human",
+    terms: ["说人话", "别堆术语", "直白", "通俗", "ai味", "ai 味", "拗口", "机器腔", "烧脑", "自然"],
+  },
+  {
+    id: "verify_evidence",
+    terms: ["实测", "测试", "单测", "贴日志", "贴输出", "证据", "跑一遍", "验证", "复现", "pass"],
+  },
+  {
+    id: "benchmark_bar",
+    terms: ["对标", "标杆", "高星", "业内", "最佳实践", "热门开源", "头部", "标准"],
+  },
+  {
+    id: "ship_release",
+    terms: ["提交", "commit", "合并", "merge", "pr", "发版", "release", "推送", "push", "分支"],
+  },
+  {
+    id: "plan_gate",
+    terms: ["plan", "先别动手", "先别改", "拍板", "边界", "风险", "只读", "追问", "方案"],
+  },
+  {
+    id: "redo_fix",
+    terms: ["重做", "重写", "重修", "撤回", "打回", "改一下", "漏洞", "误导", "根因"],
+  },
+  {
+    id: "video_pacing",
+    terms: ["节奏", "转场", "盲听", "口播", "完播", "割裂", "成片", "竖屏", "横屏", "审片"],
+  },
+  {
+    id: "approve_go",
+    terms: ["开工", "直接弄", "全套", "按推荐", "确认", "ok", "同意", "愿意", "开干"],
+  },
+];
+
 /**
- * 解析本机私有自学习记忆文件路径（${PLUGIN_DATA}/style_memory.jsonl）
+ * 解析本机私有自学习记忆文件路径（PREDICTOR_MEMORY_PATH > PREDICTOR_DATA_DIR/style_memory.jsonl > CLI --memory > ${PLUGIN_DATA}/style_memory.jsonl）
  */
 export function resolveMemoryPath({
   memoryArg = "",
@@ -25,6 +64,11 @@ export function resolveMemoryPath({
   const envOverride = (process.env.PREDICTOR_MEMORY_PATH || "").trim();
   if (envOverride) {
     return path.resolve(envOverride);
+  }
+
+  const dataDir = resolveDataDirEnv();
+  if (dataDir) {
+    return path.join(dataDir, "style_memory.jsonl");
   }
 
   const trimmedArg = String(memoryArg || "").trim();
@@ -72,6 +116,14 @@ function cleanMemoryField(text, maxChars = 260) {
     : scrubbed;
 }
 
+function deriveEntryId(entry) {
+  if (typeof entry?.id === "string" && entry.id.trim()) {
+    return entry.id.trim();
+  }
+  const seed = `${entry?.ts || ""}|${entry?.convId || ""}|${entry?.stepIndex ?? ""}|${entry?.userReply || ""}`;
+  return `m_${crypto.createHash("sha1").update(seed).digest("hex").slice(0, 10)}`;
+}
+
 function extractBigrams(text) {
   const normalized = String(text ?? "")
     .toLowerCase()
@@ -92,19 +144,35 @@ function extractBigrams(text) {
   return grams;
 }
 
+function extractConceptIds(text) {
+  const lower = String(text ?? "")
+    .toLowerCase()
+    .replace(/\s+/g, " ");
+  const found = new Set();
+  if (!lower) return found;
+  for (const group of CONCEPT_SYNONYM_GROUPS) {
+    if (group.terms.some((t) => lower.includes(t))) {
+      found.add(group.id);
+    }
+  }
+  return found;
+}
+
+function computeSetJaccard(setA, setB) {
+  if (!setA || !setB || setA.size === 0 || setB.size === 0) return 0;
+  let overlap = 0;
+  for (const item of setA) {
+    if (setB.has(item)) overlap += 1;
+  }
+  return overlap / (setA.size + setB.size - overlap);
+}
+
 export function computeTextSimilarity(a, b) {
   const cleanA = String(a ?? "").trim().toLowerCase();
   const cleanB = String(b ?? "").trim().toLowerCase();
   if (!cleanA || !cleanB) return 0;
   if (cleanA === cleanB) return 1;
-  const setA = extractBigrams(cleanA);
-  const setB = extractBigrams(cleanB);
-  if (setA.size === 0 || setB.size === 0) return 0;
-  let overlap = 0;
-  for (const g of setA) {
-    if (setB.has(g)) overlap += 1;
-  }
-  return overlap / (setA.size + setB.size - overlap);
+  return computeSetJaccard(extractBigrams(cleanA), extractBigrams(cleanB));
 }
 
 /**
@@ -130,7 +198,14 @@ export function loadStyleMemory(memoryPath = DEFAULT_STYLE_MEMORY_PATH) {
       try {
         const parsed = JSON.parse(trimmed);
         if (parsed && typeof parsed.userReply === "string" && parsed.userReply.trim()) {
-          entries.push(parsed);
+          entries.push({
+            ...parsed,
+            id: deriveEntryId(parsed),
+            pinned: Boolean(parsed.pinned),
+            domains: Array.isArray(parsed.domains)
+              ? parsed.domains.filter((d) => typeof d === "string" && d.trim())
+              : [],
+          });
         }
       } catch {
         // 忽略损坏单行
@@ -151,11 +226,25 @@ export function getStyleMemoryMtimeMs(memoryPath = DEFAULT_STYLE_MEMORY_PATH) {
   }
 }
 
+function pruneMemoryEntries(entries) {
+  const pinned = entries.filter((e) => e.pinned).slice(-MAX_PINNED_ENTRIES);
+  const pinnedIds = new Set(pinned.map((e) => e.id));
+  const maxRegular = Math.max(10, MAX_MEMORY_ENTRIES - pinned.length);
+  const regular = entries
+    .filter((e) => !pinnedIds.has(e.id))
+    .map((e) => (e.pinned ? { ...e, pinned: false } : e))
+    .slice(-maxRegular);
+  return [...pinned, ...regular].sort(
+    (a, b) => Date.parse(a.ts || 0) - Date.parse(b.ts || 0)
+  );
+}
+
 function writeMemoryEntriesAtomic(memoryPath, entries) {
   const dir = path.dirname(memoryPath);
   fs.mkdirSync(dir, { recursive: true });
+  const pruned = pruneMemoryEntries(entries);
   const content =
-    entries.map((e) => JSON.stringify(e)).join("\n") + (entries.length ? "\n" : "");
+    pruned.map((e) => JSON.stringify(e)).join("\n") + (pruned.length ? "\n" : "");
   const tmpPath = path.join(
     dir,
     `.style_memory.${process.pid}.${Date.now()}.${++atomicTmpSeq}.tmp`
@@ -165,7 +254,7 @@ function writeMemoryEntriesAtomic(memoryPath, entries) {
 }
 
 /**
- * 写入一条真实用户决策记忆（按 convId+stepIndex 或近期重复内容自动去重，滚动保留最近 60 条）
+ * 写入一条真实用户决策记忆（钉选条目永不被滚动淘汰；按 convId+stepIndex 或 30min 合并窗口防重复）
  */
 export function recordStyleMemory(
   memoryPath = DEFAULT_STYLE_MEMORY_PATH,
@@ -177,6 +266,8 @@ export function recordStyleMemory(
     userReply = "",
     predictedTop1 = "",
     scene = "",
+    domains = [],
+    pinned = false,
   } = {}
 ) {
   if (!memoryPath) return { recorded: false, stats: computeMemoryStats(memoryPath) };
@@ -193,8 +284,10 @@ export function recordStyleMemory(
   const existing = loadStyleMemory(memoryPath);
   const cleanConvId = String(conversationId || "").trim();
   const normalizedStep = typeof stepIndex === "number" ? stepIndex : null;
+  const cleanDomains = Array.isArray(domains)
+    ? domains.filter((d) => typeof d === "string" && d.trim() && d !== "general").slice(0, 3)
+    : [];
 
-  // 防止同一会话同一 step 或显式侧边栏发送(stepIndex=null)与长任务结束后的被动观测重复记账
   const duplicateIdx = existing.findIndex((item) => {
     if (
       cleanConvId &&
@@ -223,8 +316,9 @@ export function recordStyleMemory(
     return false;
   });
 
-  const entry = {
-    ts: new Date().toISOString(),
+  const ts = new Date().toISOString();
+  const baseEntry = {
+    ts,
     convId: cleanConvId,
     stepIndex: normalizedStep,
     outcome: validOutcome,
@@ -232,10 +326,12 @@ export function recordStyleMemory(
     userReply: cleanReply,
     predictedTop1: cleanMemoryField(predictedTop1, 140),
     scene: String(scene || "").trim(),
+    domains: cleanDomains,
+    pinned: Boolean(pinned),
   };
+  const entry = { id: deriveEntryId(baseEntry), ...baseEntry };
 
   if (duplicateIdx >= 0) {
-    // 若已有记录是粗粒度被动观测，允许被更精确的 exact_hit/edited_hit 覆盖，且保留 stepIndex
     const prev = existing[duplicateIdx];
     const rankWeight = { self_written: 1, edited_hit: 2, exact_hit: 3 };
     const merged = {
@@ -244,19 +340,104 @@ export function recordStyleMemory(
       aiHook: prev.aiHook || entry.aiHook,
       predictedTop1: prev.predictedTop1 || entry.predictedTop1,
       scene: prev.scene || entry.scene,
+      domains: prev.domains?.length ? prev.domains : entry.domains,
+      pinned: Boolean(prev.pinned || entry.pinned),
       outcome:
         (rankWeight[entry.outcome] || 1) >= (rankWeight[prev.outcome] || 1)
           ? entry.outcome
           : prev.outcome,
     };
     existing[duplicateIdx] = merged;
-    writeMemoryEntriesAtomic(memoryPath, existing.slice(-MAX_MEMORY_ENTRIES));
-    return { recorded: false, merged: true, stats: computeMemoryStats(memoryPath) };
+    writeMemoryEntriesAtomic(memoryPath, existing);
+    return { recorded: false, merged: true, entry: merged, stats: computeMemoryStats(memoryPath) };
   }
 
-  const next = [...existing, entry].slice(-MAX_MEMORY_ENTRIES);
-  writeMemoryEntriesAtomic(memoryPath, next);
+  writeMemoryEntriesAtomic(memoryPath, [...existing, entry]);
   return { recorded: true, entry, stats: computeMemoryStats(memoryPath) };
+}
+
+/**
+ * 切换某条记忆的「📌 钉选黄金样例」状态
+ */
+export function togglePinStyleMemory(
+  memoryPath = DEFAULT_STYLE_MEMORY_PATH,
+  entryId = ""
+) {
+  const id = String(entryId || "").trim();
+  if (!memoryPath || !id) {
+    return { ok: false, entries: listStyleMemoryEntries(memoryPath), stats: computeMemoryStats(memoryPath) };
+  }
+  const existing = loadStyleMemory(memoryPath);
+  const idx = existing.findIndex((e) => e.id === id);
+  if (idx < 0) {
+    return { ok: false, entries: listStyleMemoryEntries(memoryPath), stats: computeMemoryStats(memoryPath) };
+  }
+  const nextPinned = !existing[idx].pinned;
+  if (nextPinned) {
+    const pinnedCount = existing.filter((e) => e.pinned).length;
+    if (pinnedCount >= MAX_PINNED_ENTRIES) {
+      return {
+        ok: false,
+        error: `最多钉选 ${MAX_PINNED_ENTRIES} 条黄金样本，请先取消旧钉选`,
+        entries: listStyleMemoryEntries(memoryPath),
+        stats: computeMemoryStats(memoryPath),
+      };
+    }
+  }
+  existing[idx] = { ...existing[idx], pinned: nextPinned };
+  writeMemoryEntriesAtomic(memoryPath, existing);
+  return {
+    ok: true,
+    pinned: nextPinned,
+    entries: listStyleMemoryEntries(memoryPath),
+    stats: computeMemoryStats(memoryPath),
+  };
+}
+
+/**
+ * 删除一条噪音记忆
+ */
+export function deleteStyleMemory(
+  memoryPath = DEFAULT_STYLE_MEMORY_PATH,
+  entryId = ""
+) {
+  const id = String(entryId || "").trim();
+  if (!memoryPath || !id) {
+    return { ok: false, entries: listStyleMemoryEntries(memoryPath), stats: computeMemoryStats(memoryPath) };
+  }
+  const existing = loadStyleMemory(memoryPath);
+  const next = existing.filter((e) => e.id !== id);
+  if (next.length === existing.length) {
+    return { ok: false, entries: listStyleMemoryEntries(memoryPath), stats: computeMemoryStats(memoryPath) };
+  }
+  writeMemoryEntriesAtomic(memoryPath, next);
+  return {
+    ok: true,
+    entries: listStyleMemoryEntries(memoryPath),
+    stats: computeMemoryStats(memoryPath),
+  };
+}
+
+/**
+ * 返回用于侧边栏记忆抽屉展示的列表（钉选置顶，其余按最新倒序）
+ */
+export function listStyleMemoryEntries(
+  memoryPath = DEFAULT_STYLE_MEMORY_PATH,
+  limit = 25
+) {
+  const all = loadStyleMemory(memoryPath);
+  const pinned = all.filter((e) => e.pinned).reverse();
+  const regular = all.filter((e) => !e.pinned).reverse();
+  return [...pinned, ...regular].slice(0, limit).map((e) => ({
+    id: e.id,
+    ts: e.ts,
+    outcome: e.outcome,
+    pinned: Boolean(e.pinned),
+    domains: e.domains || [],
+    scene: e.scene || "",
+    aiHook: e.aiHook || "",
+    userReply: e.userReply,
+  }));
 }
 
 /**
@@ -292,19 +473,25 @@ export function classifyOutcomeAgainstCandidates(userReply, candidates = []) {
 }
 
 /**
- * 按与当前 <ai_closing_hook> 的相似度 + 纠偏权重 + 时间新鲜度，召回最贴切的真实历史 Few-Shot 样例
+ * 零延迟本地混合召回：
+ * 结合 <ai_closing_hook> 2-gram 相似度 + 中文概念同义词组匹配 + 领域重叠 + 场景意图 + 钉选黄金样例高权
  */
 export function retrieveRelevantMemory(
   memoryPath = DEFAULT_STYLE_MEMORY_PATH,
-  { aiHook = "", currentContext = "", limit = 4 } = {}
+  { aiHook = "", currentContext = "", domains = [], scene = "", limit = 4 } = {}
 ) {
   const entries = loadStyleMemory(memoryPath);
   if (entries.length === 0 || limit <= 0) return [];
 
   const query = `${aiHook || ""} ${currentContext || ""}`.trim();
   const hookQuery = String(aiHook || currentContext || "").trim();
+  const queryConcepts = extractConceptIds(query);
+  const queryDomains = new Set(
+    (Array.isArray(domains) ? domains : []).filter((d) => d && d !== "general")
+  );
+
   const scored = entries.map((entry, idx) => {
-    const recency = (idx + 1) / entries.length; // 0..1 越新越高
+    const recency = (idx + 1) / entries.length;
     const hookSim =
       hookQuery && entry.aiHook
         ? computeTextSimilarity(hookQuery, entry.aiHook)
@@ -312,17 +499,35 @@ export function retrieveRelevantMemory(
     const fullSim = query
       ? computeTextSimilarity(query, `${entry.aiHook || ""} ${entry.userReply || ""}`)
       : 0;
-    // 语义场景相似度主导；无强匹配时按纠偏权重与时间新鲜度兜底
+    const entryConcepts = extractConceptIds(
+      `${entry.aiHook || ""} ${entry.userReply || ""}`
+    );
+    const conceptSim = computeSetJaccard(queryConcepts, entryConcepts);
+
+    const entryDomains = new Set(
+      (entry.domains || []).filter((d) => d && d !== "general")
+    );
+    const domainSim = computeSetJaccard(queryDomains, entryDomains);
+    const sceneBonus =
+      scene && entry.scene && entry.scene === scene ? 0.08 : 0;
+
     const outcomeBonus =
       entry.outcome === "edited_hit"
-        ? 0.08
+        ? 0.06
         : entry.outcome === "self_written"
-          ? 0.06
+          ? 0.05
           : 0.03;
-    const lengthBonus =
-      entry.userReply.length >= 12 && entry.userReply.length <= 180 ? 0.02 : 0;
+    const pinnedBonus = entry.pinned ? 0.18 : 0;
+
     const score =
-      hookSim * 0.72 + fullSim * 0.28 + recency * 0.1 + outcomeBonus + lengthBonus;
+      hookSim * 0.48 +
+      fullSim * 0.2 +
+      conceptSim * 0.24 +
+      domainSim * 0.14 +
+      sceneBonus +
+      recency * 0.06 +
+      outcomeBonus +
+      pinnedBonus;
     return { entry, score };
   });
 
@@ -351,6 +556,10 @@ export function computeMemoryStats(
   const recent = entries.slice(-recentWindow);
   let exactHits = 0;
   let editedHits = 0;
+  let pinnedCount = 0;
+  for (const e of entries) {
+    if (e.pinned) pinnedCount += 1;
+  }
   for (const e of recent) {
     if (e.outcome === "exact_hit") exactHits += 1;
     else if (e.outcome === "edited_hit") editedHits += 1;
@@ -362,6 +571,7 @@ export function computeMemoryStats(
       : 0;
   return {
     total: entries.length,
+    pinnedCount,
     recentCount,
     exactHits,
     editedHits,

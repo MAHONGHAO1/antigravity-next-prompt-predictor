@@ -9,6 +9,13 @@ import {
   ensurePersonaFile,
 } from "./persona.mjs";
 import {
+  buildDomainOverlayBlock,
+  detectDialogueDomains,
+  formatDomainLabels,
+  formatWorkspaceGitLine,
+  inspectWorkspaceGitState,
+} from "./context-intel.mjs";
+import {
   classifyOutcomeAgainstCandidates,
   computeMemoryStats,
   getStyleMemoryMtimeMs,
@@ -25,8 +32,21 @@ import {
 } from "./transcript.mjs";
 
 export const GEMINI_MODEL = "gemini-4-hydrogen";
+export const FAST_TRACK_MODEL = "gemini-3.5-flash-lite";
 export const DEFAULT_THINKING_LEVEL = "medium";
 export const DEFAULT_LENGTH_MODE = "adaptive";
+
+const FAST_ONLY_MODEL_IDS = new Set([
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
+  "gemini-3.1-flash-lite-preview",
+]);
+
+export function supportsDualTrack(modelId) {
+  const m = String(modelId || "").trim();
+  if (!m) return true;
+  return !FAST_ONLY_MODEL_IDS.has(m);
+}
 
 export const THINKING_LEVEL_OPTIONS = [
   { id: "minimal", label: "思考: 极简" },
@@ -109,10 +129,10 @@ export const MODEL_OPTIONS = [
 ];
 
 const THINKING_BUDGETS = {
-  minimal: { maxOutputTokens: 800, primaryMs: 9_000, finalMs: 14_000 },
-  low: { maxOutputTokens: 2048, primaryMs: 11_000, finalMs: 16_000 },
-  medium: { maxOutputTokens: 4096, primaryMs: 16_000, finalMs: 22_000 },
-  high: { maxOutputTokens: 8192, primaryMs: 26_000, finalMs: 35_000 },
+  minimal: { maxOutputTokens: 1024, primaryMs: 5_000, finalMs: 9_000 },
+  low: { maxOutputTokens: 2048, primaryMs: 8_500, finalMs: 14_000 },
+  medium: { maxOutputTokens: 4096, primaryMs: 12_000, finalMs: 18_000 },
+  high: { maxOutputTokens: 8192, primaryMs: 19_000, finalMs: 28_000 },
 };
 
 const PROXY_CONNECT_TIMEOUT_MS = 2000;
@@ -976,20 +996,25 @@ function buildLengthDirective(lengthMode) {
   );
 }
 
-function buildExecutionSignalsBlock(signals) {
-  if (!signals || typeof signals !== "object") return "";
+function buildExecutionSignalsBlock(signals, gitState = null) {
   const lines = [];
-  if (Array.isArray(signals.touchedFiles) && signals.touchedFiles.length > 0) {
-    lines.push(`本轮触达文件：${signals.touchedFiles.join(", ")}`);
+  if (signals && typeof signals === "object") {
+    if (Array.isArray(signals.touchedFiles) && signals.touchedFiles.length > 0) {
+      lines.push(`本轮触达文件：${signals.touchedFiles.join(", ")}`);
+    }
+    if (Array.isArray(signals.toolKinds) && signals.toolKinds.length > 0) {
+      lines.push(`本轮动作类型：${signals.toolKinds.join(" / ")}`);
+    }
+    if (signals.hadToolError) {
+      lines.push("状态提示：本轮工具执行出现过异常或失败。");
+    }
+    if (signals.hasPendingSteps) {
+      lines.push("状态提示：当前任务清单仍有未完成步骤。");
+    }
   }
-  if (Array.isArray(signals.toolKinds) && signals.toolKinds.length > 0) {
-    lines.push(`本轮动作类型：${signals.toolKinds.join(" / ")}`);
-  }
-  if (signals.hadToolError) {
-    lines.push("状态提示：本轮工具执行出现过异常或失败。");
-  }
-  if (signals.hasPendingSteps) {
-    lines.push("状态提示：当前任务清单仍有未完成步骤。");
+  const gitLine = formatWorkspaceGitLine(gitState);
+  if (gitLine) {
+    lines.push(gitLine);
   }
   return lines.join("\n");
 }
@@ -1001,8 +1026,9 @@ function formatMemoryFewShots(entries) {
       const hookPart = e.aiHook
         ? `AI结尾「${e.aiHook.replace(/\n+/g, " ").slice(0, 90)}」 -> `
         : "";
-      const tag =
-        e.outcome === "exact_hit"
+      const tag = e.pinned
+        ? "★ 黄金样本"
+        : e.outcome === "exact_hit"
           ? "已采纳"
           : e.outcome === "edited_hit"
             ? "用户改写"
@@ -1061,6 +1087,7 @@ function detectPassiveUserTurnFeedback(
       userReply: newUserText,
       predictedTop1: prevPred.candidates?.[0]?.text || "",
       scene: prevPred.scene || "",
+      domains: prevPred.domains || [],
     });
   } catch {
     // 私有记忆写入失败绝不影响主预测链路
@@ -1080,6 +1107,7 @@ export async function predictNextSentences({
   model = "",
   thinkingLevel = DEFAULT_THINKING_LEVEL,
   lengthMode = DEFAULT_LENGTH_MODE,
+  track = "default",
   draftHint = "",
   draftMode = "",
   quickPhrases = [],
@@ -1096,6 +1124,9 @@ export async function predictNextSentences({
 
   const trimmedDraft = String(draftHint || "").trim().slice(0, 600);
   const cleanConvId = String(conversationId || "").trim();
+  const normalizedTrack =
+    track === "fast" || track === "deep" ? track : "default";
+  const isFastTrack = normalizedTrack === "fast" && !trimmedDraft;
   const transcriptPath = cleanConvId
     ? getTranscriptPath(cleanConvId, brainDir)
     : null;
@@ -1125,8 +1156,12 @@ export async function predictNextSentences({
         ? ""
         : resolveMemoryPath({ personaPath: resolvedPersonaPath });
 
-  const requestedModel = String(model || "").trim() || GEMINI_MODEL;
-  const normalizedThinkingLevel = normalizeThinkingLevel(thinkingLevel);
+  const requestedModel = isFastTrack
+    ? FAST_TRACK_MODEL
+    : String(model || "").trim() || GEMINI_MODEL;
+  const normalizedThinkingLevel = isFastTrack
+    ? "minimal"
+    : normalizeThinkingLevel(thinkingLevel);
   const normalizedLengthMode = normalizeLengthMode(lengthMode);
 
   let extracted = {
@@ -1172,7 +1207,7 @@ export async function predictNextSentences({
         )
       : null;
   const phraseSig = computeQuickPhrasesSignature(quickPhrases);
-  const cacheKey = `${cleanConvId}:${anchorStep}:${Math.trunc(personaMtimeMs)}:${Math.trunc(memoryMtimeMs)}:${requestedModel}:${normalizedThinkingLevel}:${normalizedLengthMode}:${phraseSig}`;
+  const cacheKey = `${cleanConvId}:${anchorStep}:${Math.trunc(personaMtimeMs)}:${Math.trunc(memoryMtimeMs)}:${requestedModel}:${normalizedThinkingLevel}:${normalizedLengthMode}:${normalizedTrack}:${phraseSig}`;
 
   if (!forceRefresh && !trimmedDraft && predictionCache.has(cacheKey)) {
     const cached = predictionCache.get(cacheKey);
@@ -1197,7 +1232,21 @@ export async function predictNextSentences({
     Boolean(initialGoal) && initialGoal !== latestUserText;
 
   const aiClosingHook = String(extracted.aiClosingHook || "").trim();
-  const execSignalsBlock = buildExecutionSignalsBlock(extracted.executionSignals);
+  const domains = detectDialogueDomains({
+    initialUserGoal: initialGoal,
+    aiClosingHook,
+    recentTurns: extracted.turns,
+    executionSignals: extracted.executionSignals,
+  });
+  const domainLabels = formatDomainLabels(domains);
+  const domainOverlayBlock = buildDomainOverlayBlock(domains);
+  const gitState = inspectWorkspaceGitState(
+    extracted.executionSignals?._rawPathsForGitOnly || []
+  );
+  const execSignalsBlock = buildExecutionSignalsBlock(
+    extracted.executionSignals,
+    gitState
+  );
   const styleSamples = Array.isArray(extracted.userStyleSamples)
     ? extracted.userStyleSamples
     : [];
@@ -1206,6 +1255,7 @@ export async function predictNextSentences({
     ? retrieveRelevantMemory(effectiveMemoryPath, {
         aiHook: aiClosingHook,
         currentContext: `${initialGoal} ${trimmedDraft}`.trim(),
+        domains,
         limit: 4,
       })
     : [];
@@ -1218,6 +1268,11 @@ export async function predictNextSentences({
   if (aiClosingHook) {
     sections.push(
       `<ai_closing_hook>\n${aiClosingHook}\n</ai_closing_hook>`
+    );
+  }
+  if (domainOverlayBlock) {
+    sections.push(
+      `<domain_focus domains="${domains.join(",")}">\n${domainOverlayBlock}\n</domain_focus>`
     );
   }
   if (execSignalsBlock) {
@@ -1490,6 +1545,7 @@ export async function predictNextSentences({
 
   const result = {
     conversationId: cleanConvId || null,
+    track: isFastTrack ? "fast" : trimmedDraft ? "default" : normalizedTrack,
     requestedModel,
     model: usedModel,
     modelLabel: modelMeta.shortLabel || usedModel,
@@ -1498,6 +1554,9 @@ export async function predictNextSentences({
     effectiveThinkingLevel: usedEffectiveThinking,
     lengthMode: normalizedLengthMode,
     draftMode: resolvedDraftMode || "",
+    domains,
+    domainLabels,
+    gitState,
     fallbackUsed,
     fallbackReason: fallbackUsed ? firstFailReason : "",
     scene,
@@ -1521,13 +1580,25 @@ export async function predictNextSentences({
     }
     predictionCache.set(cacheKey, result);
     if (typeof anchorStep === "number") {
-      lastPredictionByConv.set(cleanConvId, {
-        basedOnStepIndex: anchorStep,
-        aiClosingHook,
-        candidates,
-        scene,
-        observedUserStepIndex: null,
-      });
+      const existingPrev = lastPredictionByConv.get(cleanConvId);
+      // 强模型 deep/default 始终覆盖快照；fast 仅在尚未有当前 step 的强模型快照时写入
+      if (
+        !isFastTrack ||
+        !existingPrev ||
+        existingPrev.basedOnStepIndex !== anchorStep
+      ) {
+        lastPredictionByConv.set(cleanConvId, {
+          basedOnStepIndex: anchorStep,
+          aiClosingHook,
+          candidates,
+          scene,
+          domains,
+          observedUserStepIndex:
+            existingPrev?.basedOnStepIndex === anchorStep
+              ? existingPrev.observedUserStepIndex
+              : null,
+        });
+      }
     }
   }
 
