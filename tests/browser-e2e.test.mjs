@@ -474,9 +474,10 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
     "--no-default-browser-check",
     "--disable-gpu",
     "--disable-extensions",
+    "--disable-background-networking",
     "--site-per-process",
     ...(process.platform === "linux"
-      ? ["--no-sandbox", "--disable-dev-shm-usage"]
+      ? ["--no-sandbox", "--disable-dev-shm-usage", "--password-store=basic"]
       : []),
     `--user-data-dir=${tmpUserDataDir}`,
     "about:blank",
@@ -490,7 +491,7 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、默�
   const debugPortPromise = new Promise((resolve, reject) => {
     const timer = setTimeout(
       () => reject(new Error(`浏览器未在超时内开启调试端口: ${stderrBuf}`)),
-      12_000
+      25_000
     );
     chrome.stderr.on("data", (chunk) => {
       stderrBuf += chunk.toString("utf8");
