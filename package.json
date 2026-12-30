@@ -1,10 +1,10 @@
 {
   "name": "antigravity-next-prompt-predictor",
-  "version": "0.4.3",
+  "version": "0.5.0",
   "license": "MIT",
   "private": false,
   "type": "module",
-  "description": "Antigravity aux_pane MCP App plugin that predicts 3 persona-guided next user prompts with Tab cycling, safe send guardrails, and zero background polling.",
+  "description": "Antigravity aux_pane MCP App plugin that predicts 3–4 owner-grade next instructions with elastic length modes, private Few-Shot style memory, long-draft polishing, one-click card send, and a 6-key quick keypad.",
   "homepage": "https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor",
   "repository": {
     "type": "git",

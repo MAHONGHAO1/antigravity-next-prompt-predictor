@@ -11,7 +11,7 @@ export const DEFAULT_BRAIN_DIR =
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-let cachedLsList = { checkedAt: 0, result: null };
+let cachedLsList = { key: "", checkedAt: 0, result: null };
 
 /**
  * 直连本地回环调用 Antigravity ConversationService/ListConversations（绝不走系统 HTTP 代理）
@@ -27,8 +27,13 @@ export function callListConversationsRpc({
       return;
     }
 
+    const cacheKey = `${lsAddress}|${csrfToken}`;
     const now = Date.now();
-    if (cachedLsList.result && now - cachedLsList.checkedAt < 2000) {
+    if (
+      cachedLsList.result &&
+      cachedLsList.key === cacheKey &&
+      now - cachedLsList.checkedAt < 2200
+    ) {
       resolve(cachedLsList.result);
       return;
     }
@@ -87,7 +92,7 @@ export function callListConversationsRpc({
                 ? parsed.conversations
                 : [],
             };
-            cachedLsList = { checkedAt: Date.now(), result };
+            cachedLsList = { key: cacheKey, checkedAt: Date.now(), result };
             resolve(result);
           } catch {
             resolve({ ok: false, reason: "bad_json", conversations: [] });

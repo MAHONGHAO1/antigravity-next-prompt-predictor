@@ -11,7 +11,7 @@ import {
   resolveGeminiApiKey,
 } from "../src/core.mjs";
 
-test("live: 已安装插件真实读取本地 brain 并调用 Gemini 3.1 Flash-Lite 生成 3 条候选句", async (t) => {
+test("live: 已安装插件真实读取本地 brain 并调用 Gemini 4 Hydrogen (Interactions API) 生成 3~4 条候选句", async (t) => {
   const apiKey = resolveGeminiApiKey();
   if (!apiKey) {
     t.skip("未检测到 GEMINI_API_KEY，跳过线上联调测试");
@@ -44,7 +44,7 @@ test("live: 已安装插件真实读取本地 brain 并调用 Gemini 3.1 Flash-L
   assert.ok(fs.existsSync(installedServer), "请先运行 npm run install:plugin");
 
   const client = new Client(
-    { name: "npp-live-smoke", version: "0.4.1" },
+    { name: "npp-live-smoke", version: "0.5.0" },
     { capabilities: {} }
   );
   const transport = new StdioClientTransport({

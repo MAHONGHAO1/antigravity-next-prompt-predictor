@@ -4,28 +4,30 @@
 [![Release](https://img.shields.io/github/v/release/MAHONGHAO1/antigravity-next-prompt-predictor)](https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
-> An `aux_pane` **MCP App** plugin for Google Antigravity (`v0.4.3`) that predicts **3–4 ranked, prompt-engineering-expert next instructions** (`≤60` ZH chars / `≤35` EN words) using **Gemini 4 / Interactions API** with **configurable thinking depth**, **draft keyword expansion**, and a **6-key quick-phrase keypad** (left-click to send, right-click / Shift+click to fill). ([变更记录 / Changelog](CHANGELOG.md))
+> An `aux_pane` **MCP App** plugin for Google Antigravity (`v0.5.0`) that predicts **3–4 owner-grade next instructions** anchored on `<ai_closing_hook>` and zero-leak execution signals, with **3 elastic length modes** (`concise` / `adaptive` / `deep`, multiline bullets supported), **private local Few-Shot style memory**, **short-draft expansion + long-draft prompt polishing**, **one-click card send**, and a **6-key quick-phrase keypad** (left-click send / right-click fill / `Alt+click` append). ([变更记录 / Changelog](CHANGELOG.md))
 >
-> 为 Google Antigravity 打造的右侧边栏 **MCP App** 下一句预测插件（`v0.4.3`）：默认接入 **Gemini 4 Hydrogen** 与 **Interactions API**（支持 **极简 / 低 / 中 / 高** 四档思考深度与 7 个模型切换、强模型优先自动降级），按**提示词工程专家**风格输出 **3–4 条高杠杆指令**（中文 `18–55` 字、硬上限 `60` 字；英文 `10–32` 词、硬上限 `35` 词）、草稿关键词扩写与底部 **6 键常用语键盘（左键直发 / 右键或 Shift+点击填入）**。
+> 为 Google Antigravity 打造的右侧边栏 **MCP App** 下一句预测插件（`v0.5.0`）：默认接入 **Gemini 4 Hydrogen** 与 **Interactions API**（`2026-05-20` 协议），显式锚定 AI 结尾钩子与零泄露执行态，结合**本机私有 Few-Shot 自学习记忆**与**三档弹性字数（简洁 / 自适应 / 深度，支持 2～3 行短分点）**输出 3～4 条高命中下一句，支持**短词扩写 + 长口语一键专业化润色**、**卡片一键⚡直发**与底部 **6 键常用语键盘（左发 / 右填 / Alt+单击追加）**。
 
 ---
 
 ## Features / 核心特性
 
-- **Prompt-engineering-expert ranked predictions / 提示词专家级概率排序**
-  - Drops rigid category slots in favor of **3–4 high-leverage instructions** (`18–55` Chinese chars, hard cap `60`; `10–32` English words, hard cap `35`; `#1` marked `★`) weaving together concrete target, negative guardrail, verification/output contract, and pacing checkpoints.
-  - Automatically classifies the turn (`answer_choice`, `next_unfinished_step`, `verify_or_probe`, `trim_or_redirect`, `wrap_up`), references concrete files/options from the latest turn, and avoids repeating your quick-keypad phrases.
-  - Extracts `initialUserGoal` and up to 6 `userStyleSamples` from your recent plain-text turns so predictions match how you actually talk.
-- **Draft keyword expansion / 草稿关键词扩写**
-  - Type a rough keyword or half-sentence in the input box and click **「按草稿扩写」** to expand it into 4 ready-to-send full prompts in your voice.
-- **6-key quick-phrase keypad / 6 键常用语键盘（左键直发 / 右键填入）**
-  - Bottom `3 × 2` keypad defaults to: `确认开工`、`继续`、`说人话`、`自查 Review`、`你实测了吗`、`先拷问方案`.
-  - **Left-click sends immediately** when safely bound (falls back to fill + copy when anti-cross-talk guard is active). **Right-click or `Shift+click` fills the input box** without sending so you can tweak before sending.
-  - Click **「自定义」** to edit labels and phrases inline (persisted to `${PLUGIN_DATA}/ui_prefs.json`, zero `localStorage`).
+- **High-accuracy Owner-grade predictions & 3 elastic length modes / 结尾钩子锚定 + 弹性三档字数**
+  - Extracts `<ai_closing_hook>` (final 1–2 paragraphs of the latest AI reply) and zero-leak `<latest_execution_signals>` (sanitized relative filenames + abstract tool kinds + error/pending flags — never code contents or stdout) so `#1 ★` directly answers what the AI just proposed or asked.
+  - Drops rigid 60-char caps in favor of **3 top-bar length modes** (`简洁` / `自适应` / `深度`): concise decisive approvals stay 6–40 ZH chars while deep specs expand up to 60–160 ZH chars (hard cap 180) with clean 2–3 line numbered bullets.
+  - Stratified `userStyleSamples` captures both quick decisions and multi-line expert prompts.
+- **Private local Few-Shot self-learning memory / 本机私有自学习记忆**
+  - Automatically logs accepted, edited, and self-written turns into `${PLUGIN_DATA}/style_memory.jsonl` (local-only, secret-scrubbed, rolling 60 entries) via both explicit sidebar sends and passive transcript observation.
+  - Retrieves the top 3–4 most relevant historical `AI hook -> real user reply` pairs as Few-Shot context and displays a lightweight local hit-rate badge.
+- **Dual-mode draft composer (Expand + Polish) / 短词扩写 + 长口语一键专业化润色**
+  - Short keywords (`≤25` chars) trigger **「按草稿扩写」**; longer voice-to-text or multi-line thoughts (`>25` chars) switch automatically to **「专业润色」**, reshaping your raw wording into 4 ready-to-send versions (concise, single-paragraph pro, structured bullets, sharper probe) — works even on empty/new conversations.
+- **One-click card send & 6-key quick-phrase keypad / 卡片一键直发 + 6 键常用语键盘**
+  - Each candidate card has a one-click **「⚡直发」** button (hidden automatically under anti-cross-talk guard) plus `Alt+1~4` / `Alt+Shift+1~4` shortcuts.
+  - Bottom `3 × 2` keypad defaults to: `确认开工`、`继续`、`说人话`、`自查 Review`、`你实测了吗`、`先拷问方案`. **Left-click sends**, **right-click / `Shift+click` fills**, and **`Alt+click` appends** to the current input. Persisted in `${PLUGIN_DATA}/ui_prefs.json`.
 - **Gemini 4 / Interactions API & thinking depth / 强推理模型与思考深度可调**
-  - Supports `/v1beta/interactions` (`store: false`, `Api-Revision: 2026-05-20`) with automatic fallback to `generateContent` and a tiered strong-model-first cascade (`4 Carbon` / `4 Neon` / `Helium` / `4 Hydrogen` → `3 Flash` → `Flash-Lite 3.5` → `Flash-Lite 3.1`) on `429`/`503`/timeout.
-  - Default model: `gemini-4-hydrogen` with `thinking_level: medium` (`minimal` / `low` / `medium` / `high` selectable in-panel; persisted in `${PLUGIN_DATA}/ui_prefs.json`).
-  - Dynamic `maxOutputTokens` (`800` / `2048` / `4096` / `8192`) and `{ thought: true }` part filtering so deep reasoning never clips JSON output.
+  - Supports `/v1beta/interactions` (`store: false`, `Api-Revision: 2026-05-20`, polymorphic `response_format: { type: "text", mime_type: "application/json", schema }`) with automatic fallback to `generateContent` and a tiered strong-model-first cascade (`4 Carbon` / `4 Neon` / `4 Argon` / `4 Hydrogen` / `3.8 Flash` → `Flash-Lite 3.5` → `Flash-Lite 3.1`) on `400`/`404`/`429`/`503`/timeout.
+  - Default model: `gemini-4-hydrogen` with `thinking_level: medium` (`minimal` / `low` / `medium` / `high` selectable in-panel and automatically clamped to each model's supported range; persisted in `${PLUGIN_DATA}/ui_prefs.json`).
+  - Dynamic `maxOutputTokens` (`800` / `2048` / `4096` / `8192`), `{ thought: true }` part filtering, and request-sequence preemption so switching models or conversations never gets dropped or overwritten by stale responses.
 - **Lock-on binding & anti-cross-talk / 打开即锁定与防串台保护**
   - Filters out `/btw` side questions (`step_index > 0`) and `SYSTEM_MESSAGE` subagent trajectories; drops intermediate background-wait chatter before `SYSTEM_MESSAGE` wakeups.
   - Defaults to locked mode (`followLatest = false`). Switching to preview another conversation disables direct send (`app.sendMessage()`) and shows safe copy + **Set as this window** rebind.
@@ -56,21 +58,21 @@
 
 ### Option 1: Prebuilt GitHub Release (Recommended, Zero Build / 推荐：免编译预构建包)
 
-The release archive (`next-prompt-predictor-v0.4.3.zip`) bundles self-contained `bin/server.cjs` and `dist/app.html` with zero `node_modules` required — no `git clone`, `npm install`, or build step needed.
+The release archive (`next-prompt-predictor-v0.5.0.zip`) bundles self-contained `bin/server.cjs` and `dist/app.html` with zero `node_modules` required — no `git clone`, `npm install`, or build step needed.
 
 **Windows PowerShell:**
 ```powershell
-$zip = "$env:TEMP\next-prompt-predictor-v0.4.3.zip"
-Invoke-WebRequest "https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/releases/download/v0.4.3/next-prompt-predictor-v0.4.3.zip" -OutFile $zip
+$zip = "$env:TEMP\next-prompt-predictor-v0.5.0.zip"
+Invoke-WebRequest "https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/releases/download/v0.5.0/next-prompt-predictor-v0.5.0.zip" -OutFile $zip
 New-Item -ItemType Directory -Force "$env:USERPROFILE\.gemini\config\plugins" | Out-Null
 Expand-Archive $zip "$env:USERPROFILE\.gemini\config\plugins" -Force
 ```
 
 **macOS / Linux:**
 ```bash
-curl -fL https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/releases/download/v0.4.3/next-prompt-predictor-v0.4.3.zip -o /tmp/next-prompt-predictor-v0.4.3.zip
+curl -fL https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/releases/download/v0.5.0/next-prompt-predictor-v0.5.0.zip -o /tmp/next-prompt-predictor-v0.5.0.zip
 mkdir -p ~/.gemini/config/plugins
-unzip -oq /tmp/next-prompt-predictor-v0.4.3.zip -d ~/.gemini/config/plugins
+unzip -oq /tmp/next-prompt-predictor-v0.5.0.zip -d ~/.gemini/config/plugins
 ```
 
 Restart Antigravity (or refresh MCP servers), open any conversation, click **`+`** in the right auxiliary pane, and pick **「下一句预测」**.
@@ -103,7 +105,7 @@ node scripts/install-plugin.mjs --uninstall --purge-data
 - Strict engineering review profile (ZH): `examples/persona_zh_strict.md`
 - Pragmatic engineer profile (EN): `examples/persona_en_pragmatic.md`
 
-On first run, the default template is copied to `${PLUGIN_DATA}/persona_prompt.md` so your edits survive plugin upgrades. Untouched stock `v0.2.0` default templates auto-upgrade to `v0.3.0`.
+On first run, the default template is copied to `${PLUGIN_DATA}/persona_prompt.md` so your edits survive plugin upgrades. Untouched stock default templates (`v0.2.0` / `v0.3.0` / `v0.4.1` / `v0.4.4`) auto-upgrade to `v0.5.0`.
 
 ---
 
@@ -112,6 +114,9 @@ On first run, the default template is copied to `${PLUGIN_DATA}/persona_prompt.m
 | Shortcut | Action |
 | --- | --- |
 | `Tab` / `Shift+Tab` | Cycle through the 3–4 predicted prompts and fill the editable box |
+| `Alt+1` – `Alt+4` | Immediately select candidate `#1–#4` into the editable box |
+| `Alt+Shift+1` – `Alt+Shift+4` | One-step send candidate `#1–#4` (falls back safely under anti-cross-talk guard) |
+| `Alt+Enter` | Expand short keyword (`≤25` chars) or polish long draft (`>25` chars / multiline) |
 | `Ctrl+Enter` / `Cmd+Enter` | Send directly to the bound conversation via `app.sendMessage()` |
 
 ---
@@ -137,14 +142,15 @@ npm run test:live
 
 ## Architecture / 目录结构
 
-- `src/prefs.mjs` — Persisted `${PLUGIN_DATA}/ui_prefs.json` (model selection & 6-key quick phrases)
-- `src/persona.mjs` — Upgrade-safe persona path resolution & legacy v0.2.0 auto-upgrade
-- `src/transcript.mjs` — Tail-first JSONL reader, intermediate-chatter drop, tail-heavy latest-turn truncation, `initialUserGoal` & `userStyleSamples`
+- `src/memory.mjs` — Private local Few-Shot style memory (`${PLUGIN_DATA}/style_memory.jsonl`), similarity retrieval, outcome classification & local hit-rate stats
+- `src/prefs.mjs` — Persisted `${PLUGIN_DATA}/ui_prefs.json` (model, thinking depth, elastic length mode & 6-key quick phrases)
+- `src/persona.mjs` — Upgrade-safe persona path resolution & untouched stock template auto-upgrade
+- `src/transcript.mjs` — Tail-first JSONL reader, `<ai_closing_hook>` extraction, zero-leak execution signals, stratified `userStyleSamples` & summary caching
 - `src/conversations.mjs` — `ConversationService.ListConversations` loopback RPC + `/btw` filter
-- `src/gemini.mjs` — `NO_PROXY`, staged proxy timeout fix, model 404 fallback, scene-adaptive & draft-expansion prompts, secret scrubbing & cache
+- `src/gemini.mjs` — Interactions API `2026-05-20`, thinking-level clamping, tiered fallback, elastic length modes, dual-mode draft expand/polish & passive memory feedback
 - `src/core.mjs` — Public barrel re-export
-- `src/server.mjs` — MCP App stdio server (`open_panel` + app-only `app_poll_state` / `app_predict_next` / `app_save_prefs`)
-- `src/ui/` — Vanilla JS + `@modelcontextprotocol/ext-apps/app-with-deps` single-file UI with 3×2 quick-phrase keypad & inline editor
+- `src/server.mjs` — MCP App stdio server (`open_panel` + app-only `app_poll_state` / `app_predict_next` / `app_save_prefs` / `app_record_feedback`)
+- `src/ui/` — Vanilla JS + `@modelcontextprotocol/ext-apps/app-with-deps` single-file UI with 3-tier length selector, one-click card send, shortcuts & `Alt+click` keypad append
 - `scripts/` — `build-ui.mjs` (callback replace + `vm.Script` gate), `build-server.mjs`, `install-plugin.mjs`
 - `plugin/` — `plugin.json`, `mcp_config.json` (`${PLUGIN_ROOT}` / `${PLUGIN_DATA}`), `assets/logo.svg`
 

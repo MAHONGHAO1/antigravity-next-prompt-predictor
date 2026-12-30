@@ -5,8 +5,10 @@ import {
   PROJECT_ROOT,
 } from "./persona.mjs";
 import {
+  DEFAULT_LENGTH_MODE,
   DEFAULT_THINKING_LEVEL,
   GEMINI_MODEL,
+  LENGTH_MODE_OPTIONS,
   MODEL_OPTIONS,
   THINKING_LEVEL_OPTIONS,
 } from "./gemini.mjs";
@@ -74,6 +76,7 @@ export const DEFAULT_UI_PREFS_PATH = path.join(
 
 const VALID_MODEL_IDS = new Set(MODEL_OPTIONS.map((m) => m.id));
 const VALID_THINKING_IDS = new Set(THINKING_LEVEL_OPTIONS.map((t) => t.id));
+const VALID_LENGTH_IDS = new Set(LENGTH_MODE_OPTIONS.map((m) => m.id));
 const MODEL_ID_RE = /^[a-z0-9][a-z0-9._-]{1,64}$/i;
 
 /**
@@ -131,6 +134,8 @@ export function normalizeQuickPhrases(list) {
 function normalizeModelId(rawModel) {
   const s = String(rawModel ?? "").trim();
   if (!s) return GEMINI_MODEL;
+  if (s === "gemini-helium") return GEMINI_MODEL;
+  if (s === "gemini-3.1-flash-lite-preview") return "gemini-3.1-flash-lite";
   if (VALID_MODEL_IDS.has(s)) return s;
   if (MODEL_ID_RE.test(s)) return s;
   return GEMINI_MODEL;
@@ -144,10 +149,19 @@ function normalizeThinkingLevel(rawLevel) {
   return DEFAULT_THINKING_LEVEL;
 }
 
+function normalizeLengthModePref(rawMode) {
+  const s = String(rawMode ?? "")
+    .trim()
+    .toLowerCase();
+  if (VALID_LENGTH_IDS.has(s)) return s;
+  return DEFAULT_LENGTH_MODE;
+}
+
 export function loadUiPrefs(prefsPath = DEFAULT_UI_PREFS_PATH) {
   const defaults = {
     model: GEMINI_MODEL,
     thinkingLevel: DEFAULT_THINKING_LEVEL,
+    lengthMode: DEFAULT_LENGTH_MODE,
     quickPhrases: DEFAULT_QUICK_PHRASES.map((p) => ({ ...p })),
   };
 
@@ -164,12 +178,14 @@ export function loadUiPrefs(prefsPath = DEFAULT_UI_PREFS_PATH) {
 
     const hasExplicitThinking =
       typeof parsed.thinkingLevel === "string" && parsed.thinkingLevel.trim().length > 0;
-    let model = normalizeModelId(parsed.model);
+    const rawModelStr = String(parsed.model ?? "").trim();
+    let model = normalizeModelId(rawModelStr);
 
     // 一次性平滑升级：旧版 v0.3.x 无 thinkingLevel 字段，若曾停留在极速/受限默认模型则自动切到强推理 gemini-4-hydrogen
     if (
       !hasExplicitThinking &&
-      (model === "gemini-3.1-flash-lite-preview" || model === "gemini-helium")
+      (rawModelStr === "gemini-3.1-flash-lite-preview" ||
+        rawModelStr === "gemini-helium")
     ) {
       model = GEMINI_MODEL;
     }
@@ -181,6 +197,7 @@ export function loadUiPrefs(prefsPath = DEFAULT_UI_PREFS_PATH) {
     return {
       model,
       thinkingLevel: normalizeThinkingLevel(parsed.thinkingLevel),
+      lengthMode: normalizeLengthModePref(parsed.lengthMode),
       quickPhrases,
     };
   } catch {
@@ -201,6 +218,12 @@ export function saveUiPrefs(prefsPath = DEFAULT_UI_PREFS_PATH, partial = {}) {
       partial.thinkingLevel.trim()
         ? normalizeThinkingLevel(partial.thinkingLevel)
         : current.thinkingLevel,
+    lengthMode:
+      partial &&
+      typeof partial.lengthMode === "string" &&
+      partial.lengthMode.trim()
+        ? normalizeLengthModePref(partial.lengthMode)
+        : current.lengthMode,
     quickPhrases:
       partial && Array.isArray(partial.quickPhrases)
         ? normalizeQuickPhrases(partial.quickPhrases)

@@ -9,6 +9,14 @@ import {
   ensurePersonaFile,
 } from "./persona.mjs";
 import {
+  classifyOutcomeAgainstCandidates,
+  computeMemoryStats,
+  getStyleMemoryMtimeMs,
+  recordStyleMemory,
+  resolveMemoryPath,
+  retrieveRelevantMemory,
+} from "./memory.mjs";
+import {
   MAX_CHARS_PER_MESSAGE,
   MAX_TURNS,
   buildDialogueContextBlock,
@@ -18,6 +26,7 @@ import {
 
 export const GEMINI_MODEL = "gemini-4-hydrogen";
 export const DEFAULT_THINKING_LEVEL = "medium";
+export const DEFAULT_LENGTH_MODE = "adaptive";
 
 export const THINKING_LEVEL_OPTIONS = [
   { id: "minimal", label: "思考: 极简" },
@@ -26,27 +35,36 @@ export const THINKING_LEVEL_OPTIONS = [
   { id: "high", label: "思考: 高" },
 ];
 
+export const LENGTH_MODE_OPTIONS = [
+  { id: "concise", label: "简洁" },
+  { id: "adaptive", label: "自适应" },
+  { id: "deep", label: "深度" },
+];
+
 export const MODEL_OPTIONS = [
   {
     id: "gemini-4-hydrogen",
-    label: "Gemini 4 Hydrogen · 强推理",
+    label: "Gemini 4 Hydrogen · 强推理默认",
     shortLabel: "4 Hydrogen",
     api: "interactions",
     supportsThinking: true,
+    supportedThinkingLevels: ["low", "medium", "high"],
   },
   {
-    id: "gemini-3-flash-preview",
-    label: "Gemini 3 Flash · 稳快推理",
-    shortLabel: "3 Flash",
-    api: "generateContent",
-    supportsThinking: true,
-  },
-  {
-    id: "gemini-helium",
-    label: "Gemini Helium · 均衡日常",
-    shortLabel: "Helium",
+    id: "gemini-3.8-flash",
+    label: "Gemini 3.8 Flash · 稳快推理",
+    shortLabel: "3.8 Flash",
     api: "interactions",
     supportsThinking: true,
+    supportedThinkingLevels: ["low", "medium", "high"],
+  },
+  {
+    id: "gemini-4-argon",
+    label: "Gemini 4 Argon · 高效前沿",
+    shortLabel: "4 Argon",
+    api: "interactions",
+    supportsThinking: true,
+    supportedThinkingLevels: ["low", "medium", "high"],
   },
   {
     id: "gemini-4-neon",
@@ -54,6 +72,7 @@ export const MODEL_OPTIONS = [
     shortLabel: "4 Neon",
     api: "interactions",
     supportsThinking: true,
+    supportedThinkingLevels: ["low", "medium", "high"],
   },
   {
     id: "gemini-4-carbon",
@@ -61,20 +80,31 @@ export const MODEL_OPTIONS = [
     shortLabel: "4 Carbon",
     api: "interactions",
     supportsThinking: true,
+    supportedThinkingLevels: ["low", "medium", "high"],
+  },
+  {
+    id: "gemini-3-flash-preview",
+    label: "Gemini 3 Flash · 兼容预览",
+    shortLabel: "3 Flash",
+    api: "generateContent",
+    supportsThinking: true,
+    supportedThinkingLevels: ["minimal", "low", "medium", "high"],
   },
   {
     id: "gemini-3.5-flash-lite",
-    label: "Flash-Lite 3.5 · 轻量快速",
+    label: "Flash-Lite 3.5 · 轻量极速",
     shortLabel: "Flash-Lite 3.5",
-    api: "generateContent",
-    supportsThinking: false,
+    api: "interactions",
+    supportsThinking: true,
+    supportedThinkingLevels: ["minimal", "low", "medium", "high"],
   },
   {
-    id: "gemini-3.1-flash-lite-preview",
-    label: "Flash-Lite 3.1 · 极速兜底",
+    id: "gemini-3.1-flash-lite",
+    label: "Flash-Lite 3.1 · 稳定兜底",
     shortLabel: "Flash-Lite 3.1",
     api: "generateContent",
-    supportsThinking: false,
+    supportsThinking: true,
+    supportedThinkingLevels: ["minimal", "low", "medium", "high"],
   },
 ];
 
@@ -99,6 +129,7 @@ const SCENE_ENUM = [
   "trim_or_redirect",
   "wrap_up",
   "draft_expand",
+  "draft_polish",
 ];
 
 const CANDIDATE_JSON_SCHEMA = {
@@ -124,10 +155,14 @@ const CANDIDATE_JSON_SCHEMA = {
 };
 
 const VALID_THINKING_IDS = new Set(THINKING_LEVEL_OPTIONS.map((t) => t.id));
+const VALID_LENGTH_MODE_IDS = new Set(LENGTH_MODE_OPTIONS.map((m) => m.id));
 
-// 内存结果缓存：同一会话同一 anchorStep、画像mtime、模型与思考深度未变时不重复消耗配额
+// 内存结果缓存：同一会话同一 anchorStep、画像mtime、记忆mtime、模型、思考深度与详略模式未变时不重复消耗配额
 const predictionCache = new Map();
 const MAX_CACHE_ENTRIES = 32;
+
+// 每个会话上一次预测快照，用于被动检测用户在主对话框真实发出的下一句并沉淀到私有记忆
+const lastPredictionByConv = new Map();
 
 let cachedUserApiKey = { checkedAt: 0, key: "" };
 let cachedWinProxy = { checkedAt: 0, proxyUrl: null };
@@ -140,6 +175,14 @@ function normalizeThinkingLevel(raw) {
   return DEFAULT_THINKING_LEVEL;
 }
 
+export function normalizeLengthMode(raw) {
+  const s = String(raw ?? "")
+    .trim()
+    .toLowerCase();
+  if (VALID_LENGTH_MODE_IDS.has(s)) return s;
+  return DEFAULT_LENGTH_MODE;
+}
+
 function getModelMeta(modelId) {
   return (
     MODEL_OPTIONS.find((m) => m.id === modelId) || {
@@ -148,8 +191,32 @@ function getModelMeta(modelId) {
       shortLabel: modelId,
       api: "generateContent",
       supportsThinking: false,
+      supportedThinkingLevels: [],
     }
   );
+}
+
+/**
+ * 将请求思考深度夹紧到目标模型官方支持的范围（例如 Gemini 4 / 3.8 Flash 最低支持 low，收到 minimal 自动升为 low）
+ */
+export function resolveEffectiveThinkingLevel(modelId, requestedLevel) {
+  const normalized = normalizeThinkingLevel(requestedLevel);
+  const meta = getModelMeta(modelId);
+  const supported = Array.isArray(meta.supportedThinkingLevels)
+    ? meta.supportedThinkingLevels
+    : [];
+  if (!meta.supportsThinking || supported.length === 0) {
+    return normalized;
+  }
+  if (supported.includes(normalized)) {
+    return normalized;
+  }
+  if (normalized === "minimal" && supported.includes("low")) {
+    return "low";
+  }
+  return supported.includes(DEFAULT_THINKING_LEVEL)
+    ? DEFAULT_THINKING_LEVEL
+    : supported[0];
 }
 
 /**
@@ -385,6 +452,9 @@ function sendHttpsViaConnectProxy(
           socket,
           servername: targetUrl.hostname,
         });
+        tlsSocket.on("error", (err) =>
+          fail(makeStagedError(err.message, "upstream_request"))
+        );
 
         const req = https.request(
           {
@@ -394,6 +464,7 @@ function sendHttpsViaConnectProxy(
             method: "POST",
             headers: {
               ...headers,
+              Connection: "close",
               "Content-Length": Buffer.byteLength(bodyStr),
             },
             createConnection: () => tlsSocket,
@@ -405,6 +476,7 @@ function sendHttpsViaConnectProxy(
             res.on("end", () => {
               if (settled) return;
               settled = true;
+              tlsSocket.destroy();
               resolve({
                 statusCode: res.statusCode || 0,
                 body: Buffer.concat(chunks).toString("utf8"),
@@ -496,15 +568,39 @@ async function postGeminiJson(
   return await sendHttpsDirect(targetUrl, headers, bodyStr, upstreamTimeoutMs);
 }
 
-function sanitizeCandidateLine(raw) {
-  let s = String(raw ?? "")
-    .replace(/\r?\n+/g, " ")
-    .replace(/^\s*(?:[\d①②③④]+[.、)）]\s*|[-*•]\s*)/, "")
-    .replace(/\*\*/g, "")
-    .replace(/^["'“”「」]+|["'“”「」]+$/g, "")
-    .trim();
-  if (s.length > 240) {
-    s = `${s.slice(0, 238)}…`;
+function sanitizeCandidateLine(
+  raw,
+  { allowMultiline = true, maxChars = 420 } = {}
+) {
+  let s = String(raw ?? "").replace(/\r\n/g, "\n").trim();
+  if (!allowMultiline) {
+    s = s
+      .replace(/\n+/g, " ")
+      .replace(/^\s*(?:[\d①②③④]+[.、)）]\s*|[-*•]\s*)/, "")
+      .replace(/\*\*/g, "")
+      .replace(/^["'“”「」]+|["'“”「」]+$/g, "")
+      .trim();
+  } else {
+    const rawLines = s
+      .split("\n")
+      .map((line) => line.replace(/\*\*/g, "").trim())
+      .filter(Boolean);
+    if (rawLines.length <= 1) {
+      s = (rawLines[0] || "")
+        .replace(/^\s*(?:[\d①②③④]+[.、)）]\s*|[-*•]\s*)/, "")
+        .replace(/^["'“”「」]+|["'“”「」]+$/g, "")
+        .trim();
+    } else {
+      // 保留合理的多行短分点（最多 5 行），剥离最外层误加的引号
+      s = rawLines
+        .slice(0, 5)
+        .join("\n")
+        .replace(/^["'“”「」]+|["'“”「」]+$/g, "")
+        .trim();
+    }
+  }
+  if (s.length > maxChars) {
+    s = `${s.slice(0, maxChars - 2).trimEnd()}…`;
   }
   return s;
 }
@@ -523,7 +619,10 @@ const LEGACY_KIND_LABELS = {
   correct_scope: "纠偏 / 收束范围",
 };
 
-export function normalizeCandidates(rawParsed) {
+export function normalizeCandidates(
+  rawParsed,
+  { allowMultiline = true, maxChars = 420 } = {}
+) {
   const list = Array.isArray(rawParsed?.candidates)
     ? rawParsed.candidates
     : Array.isArray(rawParsed)
@@ -536,7 +635,10 @@ export function normalizeCandidates(rawParsed) {
   for (let i = 0; i < list.length; i++) {
     const item = list[i];
     if (!item || typeof item !== "object") continue;
-    const text = sanitizeCandidateLine(item.text || "");
+    const text = sanitizeCandidateLine(item.text || "", {
+      allowMultiline,
+      maxChars,
+    });
     if (!text) continue;
     const dedupeKey = text.toLowerCase();
     if (seenTexts.has(dedupeKey)) continue;
@@ -586,9 +688,21 @@ function stripLegacyFixedSlots(personaPrompt) {
 }
 
 function buildAttemptCascade(requestedModel) {
-  const model = String(requestedModel || "").trim() || GEMINI_MODEL;
+  const rawModel = String(requestedModel || "").trim() || GEMINI_MODEL;
+  const model =
+    rawModel === "gemini-helium"
+      ? GEMINI_MODEL
+      : rawModel === "gemini-3.1-flash-lite-preview"
+        ? "gemini-3.1-flash-lite"
+        : rawModel;
+
   const g4H = {
     model: "gemini-4-hydrogen",
+    api: "generateContent",
+    supportsThinking: true,
+  };
+  const g38F = {
+    model: "gemini-3.8-flash",
     api: "generateContent",
     supportsThinking: true,
   };
@@ -600,12 +714,12 @@ function buildAttemptCascade(requestedModel) {
   const g35FL = {
     model: "gemini-3.5-flash-lite",
     api: "generateContent",
-    supportsThinking: false,
+    supportsThinking: true,
   };
   const g31FL = {
-    model: "gemini-3.1-flash-lite-preview",
+    model: "gemini-3.1-flash-lite",
     api: "generateContent",
-    supportsThinking: false,
+    supportsThinking: true,
   };
 
   let raw;
@@ -614,7 +728,15 @@ function buildAttemptCascade(requestedModel) {
       { model: "gemini-4-carbon", api: "interactions", supportsThinking: true },
       { model: "gemini-4-neon", api: "interactions", supportsThinking: true },
       g4H,
-      g3F,
+      g38F,
+      g35FL,
+      g31FL,
+    ];
+  } else if (model === "gemini-4-argon") {
+    raw = [
+      { model: "gemini-4-argon", api: "interactions", supportsThinking: true },
+      g4H,
+      g38F,
       g35FL,
       g31FL,
     ];
@@ -622,15 +744,7 @@ function buildAttemptCascade(requestedModel) {
     raw = [
       { model: "gemini-4-neon", api: "interactions", supportsThinking: true },
       g4H,
-      g3F,
-      g35FL,
-      g31FL,
-    ];
-  } else if (model === "gemini-helium") {
-    raw = [
-      { model: "gemini-helium", api: "interactions", supportsThinking: true },
-      g4H,
-      g3F,
+      g38F,
       g35FL,
       g31FL,
     ];
@@ -642,22 +756,32 @@ function buildAttemptCascade(requestedModel) {
         supportsThinking: true,
       },
       g4H,
-      g3F,
+      g38F,
+      g35FL,
+      g31FL,
+    ];
+  } else if (model === "gemini-3.8-flash") {
+    raw = [
+      { model: "gemini-3.8-flash", api: "interactions", supportsThinking: true },
+      g38F,
+      g4H,
       g35FL,
       g31FL,
     ];
   } else if (model === "gemini-3-flash-preview") {
-    raw = [g3F, g4H, g35FL, g31FL];
+    raw = [g3F, g38F, g4H, g35FL, g31FL];
   } else if (model === "gemini-3.5-flash-lite") {
-    raw = [g35FL, g31FL];
-  } else if (
-    model === "gemini-3.1-flash-lite-preview" ||
-    model === "gemini-3.1-flash-lite"
-  ) {
     raw = [
-      { model, api: "generateContent", supportsThinking: false },
+      {
+        model: "gemini-3.5-flash-lite",
+        api: "interactions",
+        supportsThinking: true,
+      },
       g35FL,
+      g31FL,
     ];
+  } else if (model === "gemini-3.1-flash-lite") {
+    raw = [g31FL, g35FL];
   } else {
     const meta = getModelMeta(model);
     raw = [
@@ -676,20 +800,36 @@ function buildAttemptCascade(requestedModel) {
   return deduped;
 }
 
-function buildInteractionsRequest(attempt, { personaPrompt, userPrompt, thinkingLevel, maxOutputTokens }) {
+function buildInteractionsRequest(
+  attempt,
+  { personaPrompt, userPrompt, thinkingLevel, maxOutputTokens }
+) {
+  const effectiveThinking = resolveEffectiveThinkingLevel(
+    attempt.model,
+    thinkingLevel
+  );
+  const generationConfig = {
+    max_output_tokens: maxOutputTokens,
+  };
+  if (attempt.supportsThinking) {
+    generationConfig.thinking_level = effectiveThinking;
+  }
+
   return {
     endpoint: "https://generativelanguage.googleapis.com/v1beta/interactions",
     extraHeaders: { "Api-Revision": INTERACTIONS_API_REVISION },
+    effectiveThinking,
     body: {
       model: attempt.model,
       system_instruction: personaPrompt,
       input: userPrompt,
       store: false,
-      generation_config: {
-        thinking_level: thinkingLevel,
-        max_output_tokens: maxOutputTokens,
+      generation_config: generationConfig,
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: CANDIDATE_JSON_SCHEMA,
       },
-      response_format: CANDIDATE_JSON_SCHEMA,
     },
   };
 }
@@ -698,6 +838,10 @@ function buildGenerateContentRequest(
   attempt,
   { personaPrompt, userPrompt, thinkingLevel, maxOutputTokens, forceRefresh }
 ) {
+  const effectiveThinking = resolveEffectiveThinkingLevel(
+    attempt.model,
+    thinkingLevel
+  );
   const generationConfig = {
     maxOutputTokens,
     responseMimeType: "application/json",
@@ -705,7 +849,7 @@ function buildGenerateContentRequest(
   };
   if (attempt.supportsThinking) {
     generationConfig.thinkingConfig = {
-      thinkingLevel: thinkingLevel.toUpperCase(),
+      thinkingLevel: effectiveThinking.toUpperCase(),
     };
   } else {
     generationConfig.temperature = forceRefresh ? 0.72 : 0.35;
@@ -714,6 +858,7 @@ function buildGenerateContentRequest(
   return {
     endpoint: `https://generativelanguage.googleapis.com/v1beta/models/${attempt.model}:generateContent`,
     extraHeaders: {},
+    effectiveThinking,
     body: {
       systemInstruction: {
         parts: [{ text: personaPrompt }],
@@ -772,13 +917,13 @@ function formatFriendlyGeminiError(statusCode, rawBody, apiKey) {
     return "Gemini 当前强推理模型高峰繁忙 (503)，已逐级重试备用模型仍繁忙，请稍后点「换一批」再试。";
   }
   if (statusCode === 429) {
-    return "Gemini 当前账户配额或频率达上限 (429)，请在顶栏切换至 4 Hydrogen / 3 Flash，或稍后再试。";
+    return "Gemini 当前账户配额或频率达上限 (429)，请在顶栏切换至 4 Hydrogen / 3.8 Flash，或稍后再试。";
   }
   if (statusCode === 401 || statusCode === 403) {
     return `GEMINI_API_KEY 无效或无访问权限 (${statusCode})，请检查环境变量配置。`;
   }
   if (statusCode === 404) {
-    return "所选模型当前不可用 (404)，请在顶栏切换至 4 Hydrogen / 3 Flash 重试。";
+    return "所选模型当前不可用 (404)，请在顶栏切换至 4 Hydrogen / 3.8 Flash 重试。";
   }
 
   let cleanMsg = "";
@@ -798,22 +943,150 @@ function formatFriendlyGeminiError(statusCode, rawBody, apiKey) {
     : `Gemini 接口异常 (HTTP ${statusCode})，请稍后点「换一批」重试。`;
 }
 
+function computeQuickPhrasesSignature(quickPhrases) {
+  if (!Array.isArray(quickPhrases) || quickPhrases.length === 0) return "";
+  return quickPhrases
+    .map((p) => `${String(p?.label || "").trim()}:${String(p?.text || "").trim()}`)
+    .join("|");
+}
+
+function buildLengthDirective(lengthMode) {
+  if (lengthMode === "concise") {
+    return (
+      `【长度与版式：简洁模式】\n` +
+      `- 全部采用单段纯文本（不换行分点），极简干脆、零废话。\n` +
+      `- 第 1 条（★ 首推）：中文 **6～35 字**（英文 4～20 词），直接顺接 AI 结尾钩子。\n` +
+      `- 第 2～4 条：中文 **12～75 字**（英文 8～40 词），一针见血。`
+    );
+  }
+  if (lengthMode === "deep") {
+    return (
+      `【长度与版式：深度专业模式】\n` +
+      `- 全部 4 条均为资深 Owner / 架构师级高信息密度专业指令。\n` +
+      `- 中文 **60～165 字**（硬上限 185 字）；英文 **32～95 词**（硬上限 110 词）。\n` +
+      `- 当同时涵盖 2～3 个要点（背景判断 + 约束边界 + 对标/验收标准）时，主动用清晰的 2～3 行编号短分点（1. / 2. / 3.），不要使用加粗或 Markdown 标题。`
+    );
+  }
+  return (
+    `【长度与版式：自适应弹性分级（默认）】\n` +
+    `- **绝不为凑字数硬塞套话**，按各条真实意图自适应长度：\n` +
+    `- 第 1 条（★ 顺势首推）：直接回应 <ai_closing_hook> 抛出的钩子。如果适合果断拍板/授权执行就 **6～40 字**（英文 4～24 词）；若需附带核心约束就 **35～85 字**（英文 20～48 词），单段直出。\n` +
+    `- 第 2 条（专业深指令 / Spec）：放宽到中文 **55～160 字**（硬上限 180 字；英文 30～90 词），讲清对象、原则/标杆标准、关键边界与验收口径；涉及多点时允许使用 2～3 行短分点（1. / 2. / 3.）。\n` +
+    `- 第 3～4 条（本质追问 / 换轨控节奏）：中文 **18～120 字**（英文 10～68 词），按实际表达需要自然定长，可用短句也可用 2 行分点。`
+  );
+}
+
+function buildExecutionSignalsBlock(signals) {
+  if (!signals || typeof signals !== "object") return "";
+  const lines = [];
+  if (Array.isArray(signals.touchedFiles) && signals.touchedFiles.length > 0) {
+    lines.push(`本轮触达文件：${signals.touchedFiles.join(", ")}`);
+  }
+  if (Array.isArray(signals.toolKinds) && signals.toolKinds.length > 0) {
+    lines.push(`本轮动作类型：${signals.toolKinds.join(" / ")}`);
+  }
+  if (signals.hadToolError) {
+    lines.push("状态提示：本轮工具执行出现过异常或失败。");
+  }
+  if (signals.hasPendingSteps) {
+    lines.push("状态提示：当前任务清单仍有未完成步骤。");
+  }
+  return lines.join("\n");
+}
+
+function formatMemoryFewShots(entries) {
+  if (!Array.isArray(entries) || entries.length === 0) return "";
+  return entries
+    .map((e) => {
+      const hookPart = e.aiHook
+        ? `AI结尾「${e.aiHook.replace(/\n+/g, " ").slice(0, 90)}」 -> `
+        : "";
+      const tag =
+        e.outcome === "exact_hit"
+          ? "已采纳"
+          : e.outcome === "edited_hit"
+            ? "用户改写"
+            : "用户亲写";
+      return `- [${tag}] ${hookPart}我真实发了：「${e.userReply}」`;
+    })
+    .join("\n");
+}
+
+function detectPassiveUserTurnFeedback(
+  memoryPath,
+  conversationId,
+  extracted
+) {
+  if (!memoryPath || !conversationId) return;
+  const prevPred = lastPredictionByConv.get(conversationId);
+  if (!prevPred || typeof prevPred.basedOnStepIndex !== "number") return;
+
+  const turns = Array.isArray(extracted?.turns) ? extracted.turns : [];
+  // 精确匹配紧接在 prevPred.basedOnStepIndex 之后的第一条真实用户回复，避免面板隐藏跨多轮后张冠李戴
+  let matchedTurn = null;
+  for (let i = 0; i < turns.length; i++) {
+    const t = turns[i];
+    if (
+      typeof t?.userStepIndex === "number" &&
+      t.userStepIndex > prevPred.basedOnStepIndex
+    ) {
+      const prevTurn = i > 0 ? turns[i - 1] : null;
+      const isDirectFollowUp =
+        !prevTurn ||
+        prevTurn.assistantStepIndex === prevPred.basedOnStepIndex ||
+        prevTurn.userStepIndex === prevPred.basedOnStepIndex;
+      if (isDirectFollowUp) {
+        matchedTurn = t;
+      }
+      break;
+    }
+  }
+
+  if (!matchedTurn) return;
+  const newUserStep = matchedTurn.userStepIndex;
+  const newUserText = String(matchedTurn.userText || "").trim();
+  if (!newUserText || prevPred.observedUserStepIndex === newUserStep) return;
+
+  prevPred.observedUserStepIndex = newUserStep;
+  const { outcome } = classifyOutcomeAgainstCandidates(
+    newUserText,
+    prevPred.candidates
+  );
+  try {
+    recordStyleMemory(memoryPath, {
+      conversationId,
+      stepIndex: newUserStep,
+      outcome,
+      aiHook: prevPred.aiClosingHook || "",
+      userReply: newUserText,
+      predictedTop1: prevPred.candidates?.[0]?.text || "",
+      scene: prevPred.scene || "",
+    });
+  } catch {
+    // 私有记忆写入失败绝不影响主预测链路
+  }
+}
+
 /**
- * 调用选定的 Gemini 4 / 3 Flash / Flash-Lite 模型（Interactions API 优先，自动降级 generateContent 与备用强模型）
- * 生成 3~4 条按概率排序的场景自适应候选下一句（或按草稿关键词扩写）
+ * 调用选定的 Gemini 4 / 3.8 Flash / Flash-Lite 模型（Interactions API 优先，自动降级 generateContent 与备用强模型）
+ * 支持：弹性字数三档（简洁/自适应/深度）、双模式草稿（扩写/专业润色）、<ai_closing_hook> 锚定、零泄露执行态与本机私有 Few-Shot 记忆
  */
 export async function predictNextSentences({
-  conversationId,
+  conversationId = "",
   brainDir = DEFAULT_BRAIN_DIR,
   personaPath = DEFAULT_TEMPLATE_PERSONA_PATH,
   defaultPersonaPath = DEFAULT_TEMPLATE_PERSONA_PATH,
+  memoryPath = undefined,
   model = "",
   thinkingLevel = DEFAULT_THINKING_LEVEL,
+  lengthMode = DEFAULT_LENGTH_MODE,
   draftHint = "",
+  draftMode = "",
   quickPhrases = [],
   forceRefresh = false,
   customTransport = null,
 } = {}) {
+  const startedAtMs = Date.now();
   const apiKey = customTransport ? "mock-key" : resolveGeminiApiKey();
   if (!apiKey) {
     throw new Error(
@@ -821,9 +1094,15 @@ export async function predictNextSentences({
     );
   }
 
-  const transcriptPath = getTranscriptPath(conversationId, brainDir);
-  if (!transcriptPath || !fs.existsSync(transcriptPath)) {
-    throw new Error(`未找到目标会话的本地记录 (${conversationId})`);
+  const trimmedDraft = String(draftHint || "").trim().slice(0, 600);
+  const cleanConvId = String(conversationId || "").trim();
+  const transcriptPath = cleanConvId
+    ? getTranscriptPath(cleanConvId, brainDir)
+    : null;
+  const hasTranscriptFile = Boolean(transcriptPath && fs.existsSync(transcriptPath));
+
+  if (!hasTranscriptFile && !trimmedDraft) {
+    throw new Error(`未找到目标会话的本地记录 (${cleanConvId})`);
   }
 
   const resolvedPersonaPath = ensurePersonaFile(personaPath, defaultPersonaPath);
@@ -838,54 +1117,123 @@ export async function predictNextSentences({
   }
   personaPrompt = stripLegacyFixedSlots(personaPrompt);
 
+  // 离线 mock 测试未显式传入 memoryPath 时不读写本机真实 plugin_data 记忆，保证隔离干净
+  const effectiveMemoryPath =
+    typeof memoryPath === "string"
+      ? memoryPath
+      : customTransport
+        ? ""
+        : resolveMemoryPath({ personaPath: resolvedPersonaPath });
+
   const requestedModel = String(model || "").trim() || GEMINI_MODEL;
   const normalizedThinkingLevel = normalizeThinkingLevel(thinkingLevel);
-  const budget = THINKING_BUDGETS[normalizedThinkingLevel] || THINKING_BUDGETS.medium;
-  const trimmedDraft = String(draftHint || "").trim().slice(0, 240);
+  const normalizedLengthMode = normalizeLengthMode(lengthMode);
 
-  const extracted = extractRecentDialogueTurns(transcriptPath, {
-    maxTurns: MAX_TURNS,
-    maxCharsPerMessage: MAX_CHARS_PER_MESSAGE,
-  });
+  let extracted = {
+    turns: [],
+    initialUserGoal: "",
+    userStyleSamples: [],
+    aiClosingHook: "",
+    executionSignals: {
+      touchedFiles: [],
+      toolKinds: [],
+      hadToolError: false,
+      hasPendingSteps: false,
+    },
+    latestRawUserText: "",
+    lastAssistantStepIndex: null,
+    lastUserStepIndex: null,
+  };
+  let summary = null;
 
-  if (extracted.turns.length === 0) {
+  if (hasTranscriptFile) {
+    extracted = extractRecentDialogueTurns(transcriptPath, {
+      maxTurns: MAX_TURNS,
+      maxCharsPerMessage: MAX_CHARS_PER_MESSAGE,
+    });
+    summary = inspectTranscriptSummary(transcriptPath);
+    detectPassiveUserTurnFeedback(effectiveMemoryPath, cleanConvId, extracted);
+  }
+
+  if (extracted.turns.length === 0 && !trimmedDraft) {
     throw new Error("当前会话暂无可提取的用户与 AI 纯文本对话记录。");
   }
 
-  const summary = inspectTranscriptSummary(transcriptPath);
-  const anchorStep = Math.max(
-    extracted.lastAssistantStepIndex ?? -1,
-    extracted.lastUserStepIndex ?? -1,
-    0
-  );
-  const cacheKey = `${conversationId}:${anchorStep}:${Math.trunc(personaMtimeMs)}:${requestedModel}:${normalizedThinkingLevel}`;
+  const memoryMtimeMs = effectiveMemoryPath
+    ? getStyleMemoryMtimeMs(effectiveMemoryPath)
+    : 0;
+
+  const anchorStep =
+    extracted.turns.length > 0
+      ? Math.max(
+          extracted.lastAssistantStepIndex ?? -1,
+          extracted.lastUserStepIndex ?? -1,
+          0
+        )
+      : null;
+  const phraseSig = computeQuickPhrasesSignature(quickPhrases);
+  const cacheKey = `${cleanConvId}:${anchorStep}:${Math.trunc(personaMtimeMs)}:${Math.trunc(memoryMtimeMs)}:${requestedModel}:${normalizedThinkingLevel}:${normalizedLengthMode}:${phraseSig}`;
 
   if (!forceRefresh && !trimmedDraft && predictionCache.has(cacheKey)) {
+    const cached = predictionCache.get(cacheKey);
     return {
-      ...predictionCache.get(cacheKey),
+      ...cached,
+      memoryStats: effectiveMemoryPath
+        ? computeMemoryStats(effectiveMemoryPath)
+        : cached.memoryStats || null,
       fromCache: true,
+      durationMs: 0,
     };
   }
 
-  const contextBlock = buildDialogueContextBlock(extracted.turns);
+  const contextBlock =
+    extracted.turns.length > 0
+      ? buildDialogueContextBlock(extracted.turns)
+      : "（当前为新对话或暂无历史轨迹，请直接结合用户草稿与画像生成）";
   const initialGoal = String(extracted.initialUserGoal || "").trim();
   const latestUserText =
     extracted.turns[extracted.turns.length - 1]?.userText || "";
   const showInitialGoal =
     Boolean(initialGoal) && initialGoal !== latestUserText;
 
+  const aiClosingHook = String(extracted.aiClosingHook || "").trim();
+  const execSignalsBlock = buildExecutionSignalsBlock(extracted.executionSignals);
   const styleSamples = Array.isArray(extracted.userStyleSamples)
     ? extracted.userStyleSamples
     : [];
+
+  const recalledMemories = effectiveMemoryPath
+    ? retrieveRelevantMemory(effectiveMemoryPath, {
+        aiHook: aiClosingHook,
+        currentContext: `${initialGoal} ${trimmedDraft}`.trim(),
+        limit: 4,
+      })
+    : [];
+  const memoryBlock = formatMemoryFewShots(recalledMemories);
 
   const sections = [];
   if (showInitialGoal) {
     sections.push(`<initial_goal>\n${initialGoal}\n</initial_goal>`);
   }
+  if (aiClosingHook) {
+    sections.push(
+      `<ai_closing_hook>\n${aiClosingHook}\n</ai_closing_hook>`
+    );
+  }
+  if (execSignalsBlock) {
+    sections.push(
+      `<latest_execution_signals>\n${execSignalsBlock}\n</latest_execution_signals>`
+    );
+  }
+  if (memoryBlock) {
+    sections.push(
+      `<personal_history_memory count="${recalledMemories.length}">\n${memoryBlock}\n</personal_history_memory>`
+    );
+  }
   if (styleSamples.length > 0) {
     sections.push(
       `<user_real_style_samples>\n` +
-        styleSamples.map((s) => `- ${s}`).join("\n") +
+        styleSamples.map((s) => `- ${s.replace(/\n+/g, " / ")}`).join("\n") +
         `\n</user_real_style_samples>`
     );
   }
@@ -905,36 +1253,71 @@ export async function predictNextSentences({
     }
   }
 
-  const thinkingFocus =
-    `<thinking_focus>\n` +
-    `输出前先快速完成三步推理（不要把推理写进 JSON）：\n` +
-    `1) 对照 <initial_goal> 和最后一轮 AI 回复，找出还没做完、没实测验证、只口头声称、边界易漏或留有选择悬念的具体缺口。\n` +
-    `2) 以提示词工程专家视角构思最省返工的下一句：融合【具体对象/动作】+【负向边界（不动什么/不加什么）】+【验收标准或输出格式】+【必要时先只读查证再动手】。\n` +
-    `3) 严格控制长度（中文 18～55 字且硬上限 60 字；英文 10～32 词且硬上限 35 词），按发生概率倒排 4 条角度错开的高杠杆指令，绝不重复底部常用语。\n` +
-    `</thinking_focus>`;
+  const lengthDirective = buildLengthDirective(normalizedLengthMode);
+  const resolvedDraftMode = trimmedDraft
+    ? draftMode === "polish" ||
+      draftMode === "expand"
+      ? draftMode
+      : trimmedDraft.length > 25 || trimmedDraft.includes("\n")
+        ? "polish"
+        : "expand"
+    : "";
 
   let taskDirective;
-  if (trimmedDraft) {
-    sections.push(`<draft_hint>\n${trimmedDraft}\n</draft_hint>`);
+  if (resolvedDraftMode === "polish") {
+    sections.push(`<draft_hint mode="polish">\n${trimmedDraft}\n</draft_hint>`);
     taskDirective =
-      `${thinkingFocus}\n\n` +
-      `【草稿扩写模式】：我正在输入框写了半截关键词或草稿 <draft_hint>。\n` +
-      `请以提示词工程专家水准结合 <recent_dialogue> 上下文，把 <draft_hint> 扩写成 **4 条**一轮能到位、可以直接发送的精准指令（第 1 条最贴合原意并补齐边界与验收；第 2–4 条分别覆盖先查证/压测边界/指定输出格式）。\n` +
-      `长度硬限制：中文 **18～55 字（硬上限 60 字）**，英文 **10～32 词（硬上限 35 词）**；scene 固定输出 "draft_expand"；每条 tag 用 2–6 个中文字标注角度。`;
+      `<thinking_focus>\n` +
+      `输出前快速完成三步推理（不要把推理写进 JSON）：\n` +
+      `1) 彻底吃透 <draft_hint> 里用户想表达的全部核心诉求、质疑点、情绪锋芒与隐含验收标准，绝不私自阉割任何一条意图。\n` +
+      `2) 对照 <ai_closing_hook> 和 <latest_execution_signals>，把口语化/发散的表述压缩提纯为精准、高掌控感、一轮能落地的专业指令，去掉重复口水词但保留用户的直白力道。\n` +
+      `3) 绝不改写成客套官话或“# Role / # Constraints”八股。\n` +
+      `</thinking_focus>\n\n` +
+      `${lengthDirective}\n\n` +
+      `【长口语一键专业化润色模式】：我刚在输入框写/语音转了一段较长的原始想法 <draft_hint>。\n` +
+      `请结合上下文把这段原话润色成 **4 个不同力度与结构的直接可发版本**（scene 固定输出 "draft_polish"，每条 tag 2～6 字）：\n` +
+      `1. 第 1 条（★ 精炼直发）：最忠实还原我原意与语气的顺滑直发版，去掉口语冗余即可直接发出。\n` +
+      `2. 第 2 条（专业单段）：资深 Owner / 架构师级高密度专业单段，补齐关键对象、判断标准与交付口径。\n` +
+      `3. 第 3 条（结构分点）：把我的诉求拆成 2～4 行清晰编号短分点（1. / 2. / 3.），条理极强、方便 AI 逐条落实（简洁模式下改为紧凑单段）。\n` +
+      `4. 第 4 条（犀利倒逼）：保留我原话的锋芒，去掉情绪废话，改成更具压迫感与验收约束的本质追问/高标准指令。`;
+  } else if (resolvedDraftMode === "expand") {
+    sections.push(`<draft_hint mode="expand">\n${trimmedDraft}\n</draft_hint>`);
+    taskDirective =
+      `<thinking_focus>\n` +
+      `输出前快速完成三步推理（不要把推理写进 JSON）：\n` +
+      `1) 结合 <ai_closing_hook>、<recent_dialogue> 和 <latest_execution_signals>，读懂 <draft_hint> 这半截词真正想让 AI 做什么。\n` +
+      `2) 参考 <personal_history_memory> 与 <user_real_style_samples> 的真实表达习惯，补足具体对象、期望标准与边界。\n` +
+      `3) 4 条必须角度明显错开，不生硬套话。\n` +
+      `</thinking_focus>\n\n` +
+      `${lengthDirective}\n\n` +
+      `【草稿关键词扩写模式】：我正在输入框写了半截关键词 <draft_hint>。\n` +
+      `请结合上下文（若暂无历史对话则直接围绕草稿意图）把 <draft_hint> 扩写成 **4 条**可直接发送的精准指令（scene 固定输出 "draft_expand"，每条 tag 2～6 字）：\n` +
+      `1. 第 1 条（★ 顺势补全）：最自然贴合原意、直接就能发出的版本（不必硬凑冗长套话）。\n` +
+      `2. 第 2 条（专业深写）：补齐具体目标、行业/质量标准与交付验收的专业版（自适应/深度模式下可 2～3 行短分点）。\n` +
+      `3. 第 3 条（本质追问）：先查根因、对标标杆或追问边界后再动手的稳妥版。\n` +
+      `4. 第 4 条（节奏控制）：收束范围、拆阶段或调用工作流（如先做方案对齐/直接闭环交付）的节奏版。`;
   } else {
     const refreshDirective = forceRefresh
-      ? `\n（主动点击了「换一批」序号 ${Date.now() % 10000}：请换一组更犀利、切入点不同的专家级指令，避免重复常规套话。）`
+      ? `\n（主动点击了「换一批」序号 ${Date.now() % 10000}：请换一组更精准、切入角度完全不同的下一句，避免重复常规套话。）`
       : "";
     taskDirective =
-      `${thinkingFocus}\n\n` +
-      `请站在**提示词工程专家**角度，紧扣最后一轮对话，替我写出此刻**最省返工、一轮能到位的 4 句高质量指令**，按实用概率从高到低排序（第 1 条标最稳妥的首推方案）。\n` +
-      `规则：\n` +
-      `1. 先判断 scene（五选一）：answer_choice（AI 刚提了选项或提问，直接点名具体方案名与约束，绝不说“选1/方案A”）、next_unfinished_step（<initial_goal> 或刚才请求还有未做完的步骤）、verify_or_probe（刚改完代码或给了结论，需要跑验证或追问未经证实的假设）、trim_or_redirect（方案过度设计或答偏了）、wrap_up（已验证收尾，提交或推进下一步）。\n` +
-      `2. 每条尽量自然融合提示词四要素：锁死具体文件/函数/命令/方案名 + 负向边界（如不动无关文件/不改接口/不新增依赖）+ 验收标准或输出格式（如贴通过日志/列3行对比表）+ 高风险时先只读查证再动手。\n` +
-      `3. 严禁重复 <quick_keypad_phrases> 里已经放在底部键盘上的泛泛万金油（如单写“继续”“review一下”）。\n` +
-      `4. 严禁 AI 腔、礼貌客套（“好的谢谢/辛苦了”）、无意义夸奖、# Role/# Constraints 八股标签、编号/加粗/换行；**中文 18～55 字（硬上限 60 字），英文 10～32 词（硬上限 35 词）**，单段纯文本直白发出。\n` +
-      `5. <user_real_style_samples> 只借鉴用户的直白语气、语言（中文出中文，英文出英文）和去客套风格，不要照搬过短的随手简写，信息密度保持提示词专家水准。\n` +
-      `6. 每条附一个 2–6 字短 tag（例如："精准推进""先查根因""边界兜底""对比表""核对提交"），4 条角度要明显错开。` +
+      `<thinking_focus>\n` +
+      `输出前先完成三步“读心”推理（不要把推理写进 JSON）：\n` +
+      `1) **死盯结尾钩子**：重点看 <ai_closing_hook>（AI 最后 1～2 段问了什么、给了什么方案/交付、留下了什么待拍板项），并对照 <initial_goal> 与 <latest_execution_signals>（刚动过哪些文件、有没有报错/未完步骤），锁定此刻用户心里**概率最高、最顺理成章想脱口而出的下一拍**。\n` +
+      `2) **对齐用户真实习惯**：仔细参考 <personal_history_memory>（你以前遇到类似结尾真实发了什么）和 <user_real_style_samples>，模仿用户真实的决策风格、掌控感与语言习惯（中文出中文，英文出英文），彻底摒弃“每条都硬塞‘不动无关文件+贴日志’”的机械八股味。\n` +
+      `3) **4 轨分工、各司其职**：按真实实用概率倒排 4 条，不要让 4 条挤在同一个审慎维度里打转。\n` +
+      `</thinking_focus>\n\n` +
+      `${lengthDirective}\n\n` +
+      `请站在**高水准项目 Owner / 资深技术负责人**的视角，紧扣最后一轮对话，预测我此刻最想发出的 **4 条下一句**：\n` +
+      `1. 先判定 scene（五选一）：answer_choice（AI 结尾刚抛出提问/选项/待确认提案）、next_unfinished_step（<initial_goal> 或流程还有未闭环步骤）、verify_or_probe（刚产出代码/方案/内容，需要追问逻辑漏洞、实测证据或去 AI 味）、trim_or_redirect（方案跑偏、效果割裂或过度设计，需要纠偏重来）、wrap_up（已验证完毕，收尾提交或进入发布）。\n` +
+      `2. 4 条轨道分工（自然适配当前场景，绝不生搬硬套）：\n` +
+      `   - **第 1 条（★ 顺势首推）**：概率绝对第一名！严格顺接 <ai_closing_hook> 的直接下一拍。该干脆授权闭环就极简直给，该选具体方案就直接拍板，让用户一眼觉得“这就是我心里刚想说的”。\n` +
+      `   - **第 2 条（专业深指令 / Spec）**：当用户想一轮高质量到位时，给出有深度、有判断标准的专业指令（自然点名具体对象/文件/问题点 + 清晰质量标准或反 AI 味/对标标杆要求 + 明确交付形态，自适应/深度模式可 2～3 行短分点）。\n` +
+      `   - **第 3 条（本质追问 / 犀利挑刺）**：直击 AI 刚才回复中最可疑的逻辑漏洞、未经证实的前提、可能被误导的根因、或效果生硬/平庸之处。\n` +
+      `   - **第 4 条（换轨 / 节奏控制）**：根据当前复杂度给出高杠杆节奏动作（如复杂变更前先用 \`/plan\` 对齐、大工程拉 \`/swarm\` 并行、先停手访谈定边界、或直接收尾提交）。仅在真正契合时才建议斜杠命令。\n` +
+      `3. 严禁重复 <quick_keypad_phrases> 里已放在底部键盘上的泛泛万金油（如单写“继续”）。\n` +
+      `4. 严禁礼貌客套（“好的谢谢/辛苦了/麻烦你”）、空心黑话（“赋能/抓手/底层逻辑/深度优化”）、加粗星号、表情符号、\`# Role / # Constraints\` 八股模板。\n` +
+      `5. 每条附一个 2～6 字短 tag（如“顺势拍板”“专业拆解”“追问根因”“节奏控盘”），4 条角度明显错开。` +
       refreshDirective;
   }
 
@@ -942,39 +1325,65 @@ export async function predictNextSentences({
 
   const cascade = buildAttemptCascade(requestedModel);
   let usedAttempt = cascade[0];
+  let usedEffectiveThinking = resolveEffectiveThinkingLevel(
+    cascade[0].model,
+    normalizedThinkingLevel
+  );
   let firstFailReason = "";
   let httpRes = null;
   let lastError = null;
+  let skipRemainingInteractions = false;
 
   for (let i = 0; i < cascade.length; i++) {
     const attempt = cascade[i];
-    const hasMore = i < cascade.length - 1;
-    const attemptTimeoutMs = hasMore ? budget.primaryMs : budget.finalMs;
+    if (skipRemainingInteractions && attempt.api === "interactions") {
+      continue;
+    }
+
+    const hasMore = cascade.slice(i + 1).some(
+      (next) => !(skipRemainingInteractions && next.api === "interactions")
+    );
+    const effectiveThinking = resolveEffectiveThinkingLevel(
+      attempt.model,
+      normalizedThinkingLevel
+    );
+    const attemptBudget =
+      THINKING_BUDGETS[effectiveThinking] || THINKING_BUDGETS.medium;
+    // 深度模式需要更充裕的 JSON 输出余量，避免长分点指令截断
+    const maxOutputTokens =
+      normalizedLengthMode === "deep"
+        ? Math.max(attemptBudget.maxOutputTokens, 4096)
+        : attemptBudget.maxOutputTokens;
+    const attemptTimeoutMs = hasMore
+      ? attemptBudget.primaryMs
+      : attemptBudget.finalMs;
 
     const reqSpec =
       attempt.api === "interactions"
         ? buildInteractionsRequest(attempt, {
             personaPrompt,
             userPrompt,
-            thinkingLevel: normalizedThinkingLevel,
-            maxOutputTokens: budget.maxOutputTokens,
+            thinkingLevel: effectiveThinking,
+            maxOutputTokens,
           })
         : buildGenerateContentRequest(attempt, {
             personaPrompt,
             userPrompt,
-            thinkingLevel: normalizedThinkingLevel,
-            maxOutputTokens: budget.maxOutputTokens,
+            thinkingLevel: effectiveThinking,
+            maxOutputTokens,
             forceRefresh,
           });
 
     usedAttempt = attempt;
+    usedEffectiveThinking = reqSpec.effectiveThinking || effectiveThinking;
 
     try {
       const res = customTransport
         ? await customTransport(reqSpec.endpoint, reqSpec.body, attempt.model, {
             api: attempt.api,
             headers: reqSpec.extraHeaders,
-            thinkingLevel: normalizedThinkingLevel,
+            thinkingLevel: usedEffectiveThinking,
+            lengthMode: normalizedLengthMode,
           })
         : await postGeminiJson(reqSpec.endpoint, apiKey, reqSpec.body, {
             upstreamTimeoutMs: attemptTimeoutMs,
@@ -987,13 +1396,21 @@ export async function predictNextSentences({
         break;
       }
 
+      const hasGenerateContentFallback = cascade
+        .slice(i + 1)
+        .some((next) => next.api === "generateContent");
       const canFallbackOn400 =
         res.statusCode === 400 &&
         attempt.api === "interactions" &&
-        hasMore &&
-        cascade[i + 1].api === "generateContent";
+        hasGenerateContentFallback;
 
-      if (hasMore && (RETRYABLE_STATUS_CODES.has(res.statusCode) || canFallbackOn400)) {
+      if (canFallbackOn400) {
+        if (!firstFailReason) firstFailReason = "HTTP 400";
+        skipRemainingInteractions = true;
+        continue;
+      }
+
+      if (hasMore && RETRYABLE_STATUS_CODES.has(res.statusCode)) {
         if (!firstFailReason) firstFailReason = `HTTP ${res.statusCode}`;
         continue;
       }
@@ -1048,43 +1465,70 @@ export async function predictNextSentences({
     throw new Error("模型输出未能解析为结构化 JSON 候选数组");
   }
 
-  const candidates = normalizeCandidates(parsedOutput);
+  const allowMultiline = normalizedLengthMode !== "concise";
+  const maxChars = normalizedLengthMode === "concise" ? 200 : 420;
+  const candidates = normalizeCandidates(parsedOutput, {
+    allowMultiline,
+    maxChars,
+  });
   const scene =
     typeof parsedOutput?.scene === "string" && SCENE_ENUM.includes(parsedOutput.scene)
       ? parsedOutput.scene
-      : trimmedDraft
-        ? "draft_expand"
-        : "next_unfinished_step";
+      : resolvedDraftMode === "polish"
+        ? "draft_polish"
+        : resolvedDraftMode === "expand"
+          ? "draft_expand"
+          : "next_unfinished_step";
 
   const usedModel = usedAttempt.model;
   const fallbackUsed = usedModel !== requestedModel;
   const modelMeta = getModelMeta(usedModel);
+  const durationMs = Math.max(0, Date.now() - startedAtMs);
+  const memoryStats = effectiveMemoryPath
+    ? computeMemoryStats(effectiveMemoryPath)
+    : null;
 
   const result = {
-    conversationId,
+    conversationId: cleanConvId || null,
     requestedModel,
     model: usedModel,
     modelLabel: modelMeta.shortLabel || usedModel,
     apiUsed: usedAttempt.api,
     thinkingLevel: normalizedThinkingLevel,
+    effectiveThinkingLevel: usedEffectiveThinking,
+    lengthMode: normalizedLengthMode,
+    draftMode: resolvedDraftMode || "",
     fallbackUsed,
     fallbackReason: fallbackUsed ? firstFailReason : "",
     scene,
     isDraftExpand: Boolean(trimmedDraft),
+    aiClosingHook,
+    memoryUsedCount: recalledMemories.length,
+    memoryStats,
     basedOnStepIndex: anchorStep,
     latestStepIndex: summary?.latestStepIndex ?? anchorStep,
     turnCountUsed: extracted.turns.length,
     candidates,
+    durationMs,
     generatedAt: new Date().toISOString(),
     fromCache: false,
   };
 
-  if (!trimmedDraft) {
+  if (!trimmedDraft && cleanConvId) {
     if (predictionCache.size >= MAX_CACHE_ENTRIES) {
       const oldestKey = predictionCache.keys().next().value;
       if (oldestKey) predictionCache.delete(oldestKey);
     }
     predictionCache.set(cacheKey, result);
+    if (typeof anchorStep === "number") {
+      lastPredictionByConv.set(cleanConvId, {
+        basedOnStepIndex: anchorStep,
+        aiClosingHook,
+        candidates,
+        scene,
+        observedUserStepIndex: null,
+      });
+    }
   }
 
   return result;

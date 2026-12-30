@@ -12,17 +12,21 @@ import {
 import {
   DEFAULT_BRAIN_DIR,
   DEFAULT_TEMPLATE_PERSONA_PATH,
+  LENGTH_MODE_OPTIONS,
   MODEL_OPTIONS,
   PROJECT_ROOT,
   THINKING_LEVEL_OPTIONS,
+  computeMemoryStats,
   ensurePersonaFile,
   getTranscriptPath,
   inspectTranscriptSummary,
   listTopLevelConversations,
   loadUiPrefs,
   predictNextSentences,
+  recordStyleMemory,
   redactSecrets,
   resolveGeminiApiKey,
+  resolveMemoryPath,
   resolvePersonaPaths,
   resolvePrefsPath,
   saveUiPrefs,
@@ -38,6 +42,7 @@ function parseCliArgs(argv) {
   let personaArg = "";
   let defaultPersonaArg = "";
   let prefsArg = "";
+  let memoryArg = "";
   let appHtmlPath =
     process.env.PREDICTOR_APP_HTML ||
     path.resolve(PROJECT_ROOT, "dist", "app.html");
@@ -61,6 +66,10 @@ function parseCliArgs(argv) {
       prefsArg = argv[++i];
     } else if (arg.startsWith("--prefs=")) {
       prefsArg = arg.slice("--prefs=".length);
+    } else if (arg === "--memory" && argv[i + 1]) {
+      memoryArg = argv[++i];
+    } else if (arg.startsWith("--memory=")) {
+      memoryArg = arg.slice("--memory=".length);
     } else if (arg === "--brain-dir" && argv[i + 1]) {
       brainDir = path.resolve(argv[++i]);
     } else if (arg.startsWith("--brain-dir=")) {
@@ -73,12 +82,14 @@ function parseCliArgs(argv) {
     defaultPersonaArg,
   });
   const prefsPath = resolvePrefsPath({ prefsArg, personaPath });
+  const memoryPath = resolveMemoryPath({ memoryArg, prefsPath, personaPath });
 
   return {
     appHtmlPath,
     personaPath,
     defaultPersonaPath,
     prefsPath,
+    memoryPath,
     brainDir,
   };
 }
@@ -172,6 +183,7 @@ async function buildPollState(
     config.defaultPersonaPath || DEFAULT_TEMPLATE_PERSONA_PATH
   );
   const prefs = loadUiPrefs(config.prefsPath);
+  const memoryStats = computeMemoryStats(config.memoryPath);
 
   return {
     conversations,
@@ -191,6 +203,9 @@ async function buildPollState(
     modelOptions: MODEL_OPTIONS,
     thinkingLevel: prefs.thinkingLevel,
     thinkingLevelOptions: THINKING_LEVEL_OPTIONS,
+    lengthMode: prefs.lengthMode,
+    lengthModeOptions: LENGTH_MODE_OPTIONS,
+    memoryStats,
     prefs,
     personaPath: effectivePersonaPath,
     personaFileUri: pathToFileURL(effectivePersonaPath).href,
@@ -208,11 +223,17 @@ export function createPredictorServer(customOpts = {}) {
   if (!config.prefsPath) {
     config.prefsPath = resolvePrefsPath({ personaPath: config.personaPath });
   }
+  if (!config.memoryPath) {
+    config.memoryPath = resolveMemoryPath({
+      prefsPath: config.prefsPath,
+      personaPath: config.personaPath,
+    });
+  }
 
   const server = new Server(
     {
       name: "next-prompt-predictor",
-      version: "0.4.3",
+      version: "0.5.0",
     },
     {
       capabilities: {
@@ -274,7 +295,7 @@ export function createPredictorServer(customOpts = {}) {
           name: "open_panel",
           title: "下一句预测",
           description:
-            "在右侧边栏打开「下一句预测」面板，自动跟随最近更新的顶层主对话并生成 3 条真人语气的候选下一句。",
+            "在右侧边栏打开「下一句预测」面板，自动绑定当前顶层主对话并按提示词专家风格生成 3~4 条候选下一句。",
           inputSchema: {
             type: "object",
             properties: {
@@ -349,11 +370,16 @@ export function createPredictorServer(customOpts = {}) {
               thinkingLevel: {
                 type: "string",
               },
+              lengthMode: {
+                type: "string",
+              },
               draftHint: {
                 type: "string",
               },
+              draftMode: {
+                type: "string",
+              },
             },
-            required: ["conversationId"],
           },
           annotations: {
             readOnlyHint: true,
@@ -366,9 +392,9 @@ export function createPredictorServer(customOpts = {}) {
         },
         {
           name: "app_save_prefs",
-          title: "保存模型与常用语偏好",
+          title: "保存模型、详略档位与常用语偏好",
           description:
-            "仅供侧边栏前端将模型选择与常用语键盘配置持久化到 plugin_data/ui_prefs.json。",
+            "仅供侧边栏前端将模型、思考深度、详略档位与常用语键盘配置持久化到 plugin_data/ui_prefs.json。",
           inputSchema: {
             type: "object",
             properties: {
@@ -376,6 +402,9 @@ export function createPredictorServer(customOpts = {}) {
                 type: "string",
               },
               thinkingLevel: {
+                type: "string",
+              },
+              lengthMode: {
                 type: "string",
               },
               quickPhrases: {
@@ -390,6 +419,33 @@ export function createPredictorServer(customOpts = {}) {
                 },
               },
             },
+          },
+          annotations: {
+            readOnlyHint: false,
+          },
+          _meta: {
+            ui: {
+              visibility: ["app"],
+            },
+          },
+        },
+        {
+          name: "app_record_feedback",
+          title: "记录本机私有采纳反馈",
+          description:
+            "仅供侧边栏前端将用户真实发送与采纳结果写入本机 plugin_data/style_memory.jsonl 用于 Few-Shot 风格对齐。",
+          inputSchema: {
+            type: "object",
+            properties: {
+              conversationId: { type: "string" },
+              stepIndex: { type: "number" },
+              outcome: { type: "string" },
+              aiHook: { type: "string" },
+              userReply: { type: "string" },
+              predictedTop1: { type: "string" },
+              scene: { type: "string" },
+            },
+            required: ["userReply"],
           },
           annotations: {
             readOnlyHint: false,
@@ -460,7 +516,9 @@ export function createPredictorServer(customOpts = {}) {
           typeof args.conversationId === "string"
             ? args.conversationId.trim()
             : "";
-        if (!conversationId) {
+        const draftHint =
+          typeof args.draftHint === "string" ? args.draftHint : "";
+        if (!conversationId && !draftHint.trim()) {
           throw new Error("缺少 conversationId 参数");
         }
         const prefs = loadUiPrefs(config.prefsPath);
@@ -472,17 +530,24 @@ export function createPredictorServer(customOpts = {}) {
           typeof args.thinkingLevel === "string" && args.thinkingLevel.trim()
             ? args.thinkingLevel.trim()
             : prefs.thinkingLevel;
-        const draftHint =
-          typeof args.draftHint === "string" ? args.draftHint : "";
+        const requestedLengthMode =
+          typeof args.lengthMode === "string" && args.lengthMode.trim()
+            ? args.lengthMode.trim()
+            : prefs.lengthMode;
+        const draftMode =
+          typeof args.draftMode === "string" ? args.draftMode.trim() : "";
         const prediction = await predictNextSentences({
           conversationId,
           brainDir: config.brainDir,
           personaPath: config.personaPath,
           defaultPersonaPath:
             config.defaultPersonaPath || DEFAULT_TEMPLATE_PERSONA_PATH,
+          memoryPath: config.memoryPath,
           model: requestedModel,
           thinkingLevel: requestedThinking,
+          lengthMode: requestedLengthMode,
           draftHint,
+          draftMode,
           quickPhrases: prefs.quickPhrases,
           forceRefresh: Boolean(args.forceRefresh),
         });
@@ -502,6 +567,8 @@ export function createPredictorServer(customOpts = {}) {
             typeof args.thinkingLevel === "string"
               ? args.thinkingLevel
               : undefined,
+          lengthMode:
+            typeof args.lengthMode === "string" ? args.lengthMode : undefined,
           quickPhrases: Array.isArray(args.quickPhrases)
             ? args.quickPhrases
             : undefined,
@@ -511,6 +578,30 @@ export function createPredictorServer(customOpts = {}) {
           structuredContent: {
             kind: "prefs_saved",
             prefs: saved,
+          },
+        };
+      }
+
+      if (toolName === "app_record_feedback") {
+        const rec = recordStyleMemory(config.memoryPath, {
+          conversationId:
+            typeof args.conversationId === "string" ? args.conversationId : "",
+          stepIndex:
+            typeof args.stepIndex === "number" ? args.stepIndex : null,
+          outcome:
+            typeof args.outcome === "string" ? args.outcome : "self_written",
+          aiHook: typeof args.aiHook === "string" ? args.aiHook : "",
+          userReply: typeof args.userReply === "string" ? args.userReply : "",
+          predictedTop1:
+            typeof args.predictedTop1 === "string" ? args.predictedTop1 : "",
+          scene: typeof args.scene === "string" ? args.scene : "",
+        });
+        return {
+          content: [{ type: "text", text: "recorded" }],
+          structuredContent: {
+            kind: "feedback_recorded",
+            recorded: Boolean(rec.recorded),
+            memoryStats: rec.stats,
           },
         };
       }

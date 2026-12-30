@@ -1,10 +1,15 @@
 import fs from "node:fs";
+import os from "node:os";
 
 export const MAX_TURNS = 5;
 export const MAX_CHARS_PER_MESSAGE = 1200;
 
 const INITIAL_TAIL_BYTES = 256 * 1024;
 const EXPANDED_TAIL_BYTES = 1024 * 1024;
+const SUMMARY_CACHE_MAX = 128;
+
+// 基于 path + mtimeMs + size 的只读摘要缓存，避免每次轮询对未变更会话重复 open/read
+const transcriptSummaryCache = new Map();
 
 /**
  * 清洗用户消息：仅提取 <USER_REQUEST> 内部正文，剥离时间戳、模型切换、系统注入与临时元数据
@@ -144,9 +149,22 @@ export function inspectTranscriptSummary(transcriptPath) {
   try {
     stat = fs.statSync(transcriptPath);
   } catch {
+    transcriptSummaryCache.delete(transcriptPath);
     return null;
   }
-  if (!stat.isFile() || stat.size === 0) return null;
+  if (!stat.isFile() || stat.size === 0) {
+    transcriptSummaryCache.delete(transcriptPath);
+    return null;
+  }
+
+  const cached = transcriptSummaryCache.get(transcriptPath);
+  if (
+    cached &&
+    cached.mtimeMs === stat.mtimeMs &&
+    cached.size === stat.size
+  ) {
+    return { ...cached.summary };
+  }
 
   const fd = fs.openSync(transcriptPath, "r");
   try {
@@ -237,7 +255,7 @@ export function inspectTranscriptSummary(transcriptPath) {
 
     const fallbackTitle = deriveFallbackTitle(firstUserText);
 
-    return {
+    const summary = {
       isTopLevelUserConversation,
       fallbackTitle,
       latestStepIndex,
@@ -248,6 +266,18 @@ export function inspectTranscriptSummary(transcriptPath) {
       lastActivityAtMs,
       lastDialogueAtMs,
     };
+
+    if (transcriptSummaryCache.size >= SUMMARY_CACHE_MAX) {
+      const oldestKey = transcriptSummaryCache.keys().next().value;
+      if (oldestKey) transcriptSummaryCache.delete(oldestKey);
+    }
+    transcriptSummaryCache.set(transcriptPath, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      summary,
+    });
+
+    return { ...summary };
   } finally {
     fs.closeSync(fd);
   }
@@ -359,18 +389,225 @@ function readInitialUserGoal(fd, fileSize) {
 
 function collectUserStyleSamples(allTurns, maxSamples = 6) {
   const seen = new Set();
-  const samples = [];
+  const shortSamples = [];
+  const richSamples = [];
+  const maxShort = Math.ceil(maxSamples / 2);
+  const maxRich = maxSamples - maxShort;
+
   for (let i = allTurns.length - 1; i >= 0; i--) {
     const raw = String(allTurns[i]?.userText || "").trim();
-    if (!raw || raw.length < 2 || raw.length > 64) continue;
-    if (raw.includes("\n") || raw.includes("```")) continue;
-    if (/^(?:\/|PS\s|\$\s|>|https?:\/\/)/i.test(raw)) continue;
-    if (seen.has(raw)) continue;
-    seen.add(raw);
-    samples.push(raw);
-    if (samples.length >= maxSamples) break;
+    if (!raw || raw.length < 2 || raw.length > 360) continue;
+    if (raw.includes("```")) continue;
+    if (/^(?:PS\s|\$\s|>|https?:\/\/|Traceback|Error:)/i.test(raw)) continue;
+
+    const normalized = raw
+      .replace(/\r\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+    const compact =
+      normalized.length > 200
+        ? `${normalized.slice(0, 198).trimEnd()}…`
+        : normalized;
+    if (seen.has(compact)) continue;
+    seen.add(compact);
+
+    if (compact.length <= 45 && !compact.includes("\n")) {
+      if (shortSamples.length < maxShort) shortSamples.push(compact);
+    } else if (richSamples.length < maxRich) {
+      richSamples.push(compact);
+    }
+
+    if (shortSamples.length >= maxShort && richSamples.length >= maxRich) {
+      break;
+    }
   }
-  return samples;
+
+  return [...richSamples, ...shortSamples].slice(0, maxSamples);
+}
+
+/**
+ * 提取最后一轮 AI 回复的结尾钩子（最后 1~2 个实质段落，<=360 字），作为预测“下一拍顺势接话”的最高权重锚点
+ */
+export function extractAiClosingHook(assistantText, maxChars = 360) {
+  const clean = String(assistantText ?? "").trim();
+  if (!clean) return "";
+  if (clean.length <= maxChars) return clean;
+
+  const paragraphs = clean
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (paragraphs.length > 1) {
+    let picked = "";
+    for (let i = paragraphs.length - 1; i >= 0; i--) {
+      const candidate = picked ? `${paragraphs[i]}\n\n${picked}` : paragraphs[i];
+      if (candidate.length <= maxChars) {
+        picked = candidate;
+      } else if (!picked) {
+        picked = paragraphs[i].slice(-maxChars).trimStart();
+        break;
+      } else {
+        break;
+      }
+    }
+    if (picked) return picked;
+  }
+
+  return clean.slice(-maxChars).trimStart();
+}
+
+const CURRENT_OS_USER_LOWER = (() => {
+  try {
+    return String(os.userInfo().username || "").toLowerCase();
+  } catch {
+    return "";
+  }
+})();
+
+const SENSITIVE_FILENAME_RE =
+  /(?:^\.env(?:\.|$)|credentials?|secrets?|id_rsa|id_ed25519|\.(?:pem|key|p12|pfx|kdbx)$|个人背景档案|token.*\.json$)/i;
+
+/**
+ * 将绝对路径脱敏为安全相对尾部（最多保留末 2 级路径，严格剥离盘符、用户主目录/用户名，并跳过敏感文件名）
+ */
+function sanitizeSafeRelativePath(rawPath) {
+  if (typeof rawPath !== "string") return "";
+  const trimmed = rawPath.trim().replace(/^["']|["']$/g, "");
+  if (!trimmed || trimmed.length > 320 || /[\r\n]/.test(trimmed)) return "";
+  if (/^https?:\/\//i.test(trimmed)) return "";
+
+  const normalized = trimmed.replace(/\\/g, "/").replace(/\/+/g, "/");
+  const segments = normalized
+    .split("/")
+    .map((s) => s.trim())
+    .filter(
+      (s) =>
+        Boolean(s) &&
+        s !== "." &&
+        s !== ".." &&
+        !/^[a-z]:$/i.test(s)
+    );
+  if (segments.length === 0) return "";
+
+  const leaf = segments[segments.length - 1];
+  // 跳过明显敏感文件名，绝不发送给模型
+  if (SENSITIVE_FILENAME_RE.test(leaf)) {
+    return "";
+  }
+  // 仅保留像文件名的末段（含扩展名或常见无后缀项目文件）
+  if (
+    !/\.[a-z0-9]{1,8}$/i.test(leaf) &&
+    !/^(?:Dockerfile|Makefile|LICENSE|README|CHANGELOG)$/i.test(leaf)
+  ) {
+    return "";
+  }
+
+  const tail = segments.slice(-2);
+  if (tail.length === 2) {
+    const parent = tail[0];
+    const grandParent =
+      segments.length >= 3 ? segments[segments.length - 3] : "";
+    const parentIsSensitiveOrUser =
+      /^(?:users|home|appdata|temp|tmp|program files|desktop|documents|downloads)$/i.test(
+        parent
+      ) ||
+      /^(?:users|home)$/i.test(grandParent) ||
+      (CURRENT_OS_USER_LOWER && parent.toLowerCase() === CURRENT_OS_USER_LOWER);
+    if (parentIsSensitiveOrUser) {
+      return leaf;
+    }
+  }
+  return tail.join("/");
+}
+
+function classifyToolKind(toolName) {
+  const n = String(toolName || "").toLowerCase();
+  if (!n) return "";
+  if (/edit|write|replace|patch|multi_edit/.test(n)) return "修改文件";
+  if (/run_command|shell|terminal|exec|powershell/.test(n)) return "执行命令";
+  if (/read_file|grep|find|search_code|list_dir/.test(n)) return "只读查证";
+  if (/browser|click|navigate|screenshot/.test(n)) return "浏览器操作";
+  if (/search_web|search_docs|get_doc/.test(n)) return "查文档/网页";
+  if (/subagent|swarm|workflow/.test(n)) return "调度代理";
+  return "";
+}
+
+/**
+ * 零隐私泄露的轻量执行态提取：
+ * 仅从最后一轮（最近一次 USER_EXPLICIT 之后）的工具步骤中提取：
+ * 1) 触达的脱敏相对文件名（<=6 个，不含盘符/用户名/文件内容）
+ * 2) 抽象工具类别（<=4 个）
+ * 3) 是否存在未完成 checklist 或工具执行失败标记（绝不携带命令行原文或终端日志）
+ */
+export function extractLatestTurnExecutionSignals(steps) {
+  const touchedFiles = [];
+  const seenFiles = new Set();
+  const toolKinds = [];
+  const seenKinds = new Set();
+  let hadToolError = false;
+  let hasPendingSteps = false;
+
+  if (!Array.isArray(steps) || steps.length === 0) {
+    return { touchedFiles, toolKinds, hadToolError, hasPendingSteps };
+  }
+
+  let lastUserIdx = -1;
+  for (let i = steps.length - 1; i >= 0; i--) {
+    if (isExplicitUserStep(steps[i])) {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  const slice = lastUserIdx >= 0 ? steps.slice(lastUserIdx + 1) : steps.slice(-12);
+
+  const PATH_KEYS = new Set([
+    "path",
+    "targetfile",
+    "filepath",
+    "file_path",
+    "absolutepath",
+    "scriptpath",
+  ]);
+
+  for (const step of slice) {
+    if (!step || typeof step !== "object") continue;
+    if (step.status && /ERROR|FAILED/i.test(String(step.status))) {
+      hadToolError = true;
+    }
+    const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
+    for (const tc of calls) {
+      const name = String(tc?.name || "");
+      const kind = classifyToolKind(name);
+      if (kind && !seenKinds.has(kind) && toolKinds.length < 4) {
+        seenKinds.add(kind);
+        toolKinds.push(kind);
+      }
+
+      const args = tc?.args || tc?.arguments;
+      if (args && typeof args === "object") {
+        if (name.toLowerCase() === "update_steps" && Array.isArray(args.steps)) {
+          hasPendingSteps = args.steps.some(
+            (s) => s?.status === "pending" || s?.status === "in_progress"
+          );
+        }
+        for (const [k, v] of Object.entries(args)) {
+          if (
+            typeof v === "string" &&
+            PATH_KEYS.has(k.toLowerCase()) &&
+            touchedFiles.length < 6
+          ) {
+            const safe = sanitizeSafeRelativePath(v);
+            if (safe && !seenFiles.has(safe)) {
+              seenFiles.add(safe);
+              touchedFiles.push(safe);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return { touchedFiles, toolKinds, hadToolError, hasPendingSteps };
 }
 
 /**
@@ -387,6 +624,7 @@ export function extractRecentDialogueTurns(
 
   const fd = fs.openSync(transcriptPath, "r");
   let bestResult = { turns: [], userStepCount: 0 };
+  let lastWindowSteps = [];
   let bytesReadWindow = 0;
   let initialUserGoal = "";
 
@@ -398,6 +636,7 @@ export function extractRecentDialogueTurns(
       const chunk = readChunkUtf8(fd, offset, readSize);
       const steps = parseJsonLinesSafe(chunk, offset > 0);
       bestResult = buildTurnsFromSteps(steps);
+      lastWindowSteps = steps;
       bytesReadWindow = readSize;
 
       // 凑够 maxTurns + 1 个用户提问或已读到文件头即停止扩读
@@ -410,7 +649,11 @@ export function extractRecentDialogueTurns(
   }
 
   const userStyleSamples = collectUserStyleSamples(bestResult.turns, 6);
+  const executionSignals = extractLatestTurnExecutionSignals(lastWindowSteps);
   const rawRecentTurns = bestResult.turns.slice(-maxTurns);
+  const latestRawAssistantText =
+    rawRecentTurns[rawRecentTurns.length - 1]?.assistantText || "";
+  const aiClosingHook = extractAiClosingHook(latestRawAssistantText, 360);
   const latestAssistantMaxChars = Math.max(maxCharsPerMessage, 2200);
   const olderAssistantMaxChars = Math.min(maxCharsPerMessage, 800);
 
@@ -442,11 +685,16 @@ export function extractRecentDialogueTurns(
       .reverse()
       .find((t) => typeof t.userStepIndex === "number")
       ?.userStepIndex ?? null;
+  const latestRawUserText =
+    rawRecentTurns[rawRecentTurns.length - 1]?.userText || "";
 
   return {
     turns: recentTurns,
     initialUserGoal,
     userStyleSamples,
+    aiClosingHook,
+    executionSignals,
+    latestRawUserText,
     totalTurnsFound: bestResult.turns.length,
     lastAssistantStepIndex,
     lastUserStepIndex,

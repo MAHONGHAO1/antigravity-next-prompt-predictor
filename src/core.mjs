@@ -14,6 +14,8 @@ export {
   buildDialogueContextBlock,
   cleanModelReplyText,
   cleanUserRequestText,
+  extractAiClosingHook,
+  extractLatestTurnExecutionSignals,
   extractRecentDialogueTurns,
   inspectTranscriptSummary,
   isExplicitUserStep,
@@ -30,16 +32,33 @@ export {
 } from "./conversations.mjs";
 
 export {
+  DEFAULT_LENGTH_MODE,
   DEFAULT_THINKING_LEVEL,
   GEMINI_MODEL,
+  LENGTH_MODE_OPTIONS,
   MODEL_OPTIONS,
   THINKING_LEVEL_OPTIONS,
   normalizeCandidates,
+  normalizeLengthMode,
   predictNextSentences,
   redactSecrets,
+  resolveEffectiveThinkingLevel,
   resolveGeminiApiKey,
   resolveOutboundProxyUrl,
 } from "./gemini.mjs";
+
+export {
+  DEFAULT_STYLE_MEMORY_PATH,
+  MAX_MEMORY_ENTRIES,
+  classifyOutcomeAgainstCandidates,
+  computeMemoryStats,
+  computeTextSimilarity,
+  getStyleMemoryMtimeMs,
+  loadStyleMemory,
+  recordStyleMemory,
+  resolveMemoryPath,
+  retrieveRelevantMemory,
+} from "./memory.mjs";
 
 export {
   DEFAULT_QUICK_PHRASES,

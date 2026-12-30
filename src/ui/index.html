@@ -96,7 +96,14 @@
     }
 
     #thinking-select {
-      width: 96px;
+      width: 84px;
+      flex-shrink: 0;
+      height: 26px;
+      font-size: 11.5px;
+    }
+
+    #length-select {
+      width: 68px;
       flex-shrink: 0;
       height: 26px;
       font-size: 11.5px;
@@ -188,6 +195,28 @@
       50% { opacity: 0.32; }
     }
 
+    .status-right {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-shrink: 0;
+    }
+
+    .memory-badge {
+      display: none;
+      font-size: 10px;
+      padding: 1px 5px;
+      border-radius: 999px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-secondary);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    .memory-badge.visible {
+      display: inline-block;
+    }
+
     .link-btn {
       background: none;
       border: none;
@@ -247,9 +276,20 @@
       color: var(--text-secondary);
     }
 
+    .card-header-right {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+
     .card-tag {
       font-weight: 600;
       color: var(--text-secondary);
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
     .card.active .card-tag {
@@ -269,11 +309,42 @@
       color: var(--accent);
     }
 
+    .card-send-btn {
+      height: 19px;
+      padding: 0 6px;
+      border-radius: 4px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-primary);
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 10px;
+      font-weight: 600;
+      cursor: pointer;
+      line-height: 1;
+      transition: border-color 0.1s, color 0.1s, background 0.1s;
+    }
+
+    .card-send-btn:hover:not(:disabled) {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .card-send-btn:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
+    .card-send-btn[hidden] {
+      display: none;
+    }
+
     .card-text {
       font-size: 12.5px;
       color: var(--text-primary);
       word-break: break-word;
-      line-height: 1.4;
+      white-space: pre-wrap;
+      line-height: 1.45;
     }
 
     .empty-box {
@@ -311,8 +382,8 @@
 
     textarea {
       width: 100%;
-      min-height: 50px;
-      max-height: 112px;
+      min-height: 52px;
+      max-height: 156px;
       resize: vertical;
       padding: 7px 8px;
       border-radius: 7px;
@@ -321,7 +392,7 @@
       color: var(--text-primary);
       font-family: inherit;
       font-size: 12.5px;
-      line-height: 1.4;
+      line-height: 1.42;
       outline: none;
     }
 
@@ -574,10 +645,13 @@
       </div>
       <div class="model-row">
         <select id="model-select" aria-label="选择预测模型" title="切换预测模型（自动保存）">
-          <option value="gemini-4-hydrogen">Gemini 4 Hydrogen · 强推理</option>
+          <option value="gemini-4-hydrogen">Gemini 4 Hydrogen · 强推理默认</option>
         </select>
-        <select id="thinking-select" aria-label="选择思考深度" title="思考深度（对 Gemini 4 / 3 Flash 生效）">
+        <select id="thinking-select" aria-label="选择思考深度" title="思考深度（对 Gemini 4 / 3.8 Flash / Flash-Lite 生效）">
           <option value="medium">思考: 中</option>
+        </select>
+        <select id="length-select" aria-label="选择详略档位" title="长度与版式：简洁(短句) / 自适应(默认弹性) / 深度(60~160字可分点)">
+          <option value="adaptive">自适应</option>
         </select>
       </div>
       <div class="status-row">
@@ -585,7 +659,10 @@
           <span id="status-dot" class="dot"></span>
           <span id="status-text">正在连接宿主…</span>
         </div>
-        <button id="btn-persona" class="link-btn" type="button" title="在侧边栏打开外置个人沟通画像文件">沟通画像</button>
+        <div class="status-right">
+          <span id="memory-badge" class="memory-badge" aria-label="本机预测命中率"></span>
+          <button id="btn-persona" class="link-btn" type="button" title="在侧边栏打开外置个人沟通画像文件">沟通画像</button>
+        </div>
       </div>
     </div>
 
@@ -595,13 +672,13 @@
 
     <div class="composer">
       <div class="composer-label-row">
-        <span><code>Tab</code> 循环填入 · 先写关键词可点「按草稿扩写」</span>
+        <span><code>Tab</code> / <code>Alt+1~4</code> 选句 · <code>Alt+Enter</code> 扩写/润色</span>
         <span id="toast-msg" class="toast"></span>
       </div>
       <textarea
         id="composer-input"
         rows="2"
-        placeholder="按 Tab 填入候选句，或敲半截关键词后点右上角扩写…"
+        placeholder="按 Tab 填入候选；写短词可扩写，贴长段口语可点「专业润色」…"
       ></textarea>
       <div id="guard-banner" class="guard-banner">
         <span id="guard-text"></span>
@@ -614,7 +691,7 @@
 
       <div class="keypad-section">
         <div class="keypad-header">
-          <span>常用语 · 左键直发 / 右键填入</span>
+          <span>常用语 · 左发 / 右填 / Alt追</span>
           <button id="btn-edit-keypad" class="link-btn" type="button">自定义</button>
         </div>
         <div id="keypad-grid" class="keypad-grid" role="group" aria-label="常用语快捷键"></div>

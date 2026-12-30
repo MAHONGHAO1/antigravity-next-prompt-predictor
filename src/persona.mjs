@@ -83,8 +83,22 @@ function isUntouchedLegacyV030Persona(text) {
   );
 }
 
+function isUntouchedLegacyV041Persona(text) {
+  if (typeof text !== "string") return false;
+  if (text.includes("v0.5")) return false;
+  const len = text.trim().length;
+  if (len < 1000 || len > 1550) return false;
+  return (
+    (text.includes("# 提示词专家画像（Antigravity 下一句预测 · v0.4.1）") ||
+      text.includes("# 提示词专家画像（Antigravity 下一句预测 · v0.4.4）")) &&
+    text.includes(
+      "只修 `src/gemini.mjs` 的代理超时监听，不改外部导出；修完跑通离线单测并贴通过日志。"
+    )
+  );
+}
+
 /**
- * 首次运行时将默认模板复制至用户持久化路径（用户已自定义则绝不覆盖；仅对未改动的旧版默认模板自动升级至 v0.4.1）
+ * 首次运行时将默认模板复制至用户持久化路径（用户已自定义则绝不覆盖；仅对未改动的旧版默认模板自动升级至 v0.5.0）
  */
 export function ensurePersonaFile(
   targetPath,
@@ -107,7 +121,8 @@ export function ensurePersonaFile(
         const existing = fs.readFileSync(targetPath, "utf8");
         if (
           isUntouchedLegacyV020Persona(existing) ||
-          isUntouchedLegacyV030Persona(existing)
+          isUntouchedLegacyV030Persona(existing) ||
+          isUntouchedLegacyV041Persona(existing)
         ) {
           fs.copyFileSync(fallback, targetPath);
         }
