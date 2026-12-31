@@ -2,6 +2,23 @@
 
 本文件按「新增」「调整与优化」「修复」「移除」四栏记录每个版本的实际变动，未发生的栏目不列出。
 
+## v0.7.0（2026-12-31）
+
+### 新增
+- **0ms 顶部闭环雷达条与 `fileView` 侧栏直开（`src/context-intel.mjs`、`src/transcript.mjs`、`src/server.mjs`、`src/ui/`）**：在 `app_poll_state` 阶段按本地确定性规则首屏零延迟渲染单行雷达条（`⚠ 有报错` / `⚠ 未跑测` / `⚡ 待闭环` / `⚡ 待拍板` / `✓ 已验证` / `⚡ 待推送` / 执行中中性态 `✓ 已改动`），预测返回后可选附带 AI 简注精修且不冲淡本地硬告警；本轮改过代码时右侧显示脱敏相对文件名按钮，点击通过 Antigravity `fileView` 在侧栏直开（过滤 `.env`、密钥等敏感文件，原始路径 URI 绝不进 Prompt）。
+- **1 秒定向微调条与 5 步撤回（`src/gemini.mjs`、`src/server.mjs`、`src/ui/`）**：新增 `APP_ONLY` 工具 `app_steer_prompt`。输入框为空时隐藏不占空间，输入文字后展开 `更严` / `缩一半` / `补验收` / `拆要点` / `唱反调` 5 个动作键与 `↩ 撤回`（最多 5 步撤回栈）。走 `gemini-3.5-flash-lite` + `minimal` 思考与极简 JSON Schema，实测 **`1.36s～1.84s`**（`70字 → 18～26字`），空白对话也能直接用。
+- **自适应模型熔断路由（`src/model-health.mjs`、`src/gemini.mjs`）**：新增内存级按 `model::api` 有界 LRU 健康追踪器（上限 32 条）：首次超时或 `408`/`429`/`5xx` 冷却 **3m**，连续 2 次及以上失败升级为 **10m**，`404` 或 Interactions `400` 协议报错冷却 **15m**（`401`/`403` 不干扰既有冷却）。实测主模型 `gemini-4-neon` 首轮超时降级 **`25.86s`** 后，次轮自动绕过冷却主模型直连 `gemini-4-hydrogen` 仅 **`13.47s`**（直省 **12.4 秒**）；顶栏手动切回原模型会立刻清除该模型冷却并重新探测。
+- **记忆抽屉画像自蒸馏（`src/memory.mjs`、`src/persona.mjs`、`src/gemini.mjs`、`src/server.mjs`、`src/ui/`）**：新增 `APP_ONLY` 工具 `app_distill_persona` 与 `app_apply_persona_rules`（服务端总计 9 个工具：`open_panel` + 8 个 `APP_ONLY`）。本机记忆满 8 条解锁「✨ 提炼习惯」（满 10 条且距上次提炼新增满 8 条亮圆点提示），按「钉选 > 改写 > 亲写 > 直采」精选最多 24 条样本对照 `persona_prompt.md` 提炼 2～4 条非重复规则（2-gram Jaccard `>= 0.72` 去重），勾选确认后脱敏并原子追加到 `persona_prompt.md` 末尾专属小节 `## 自动提炼习惯规则（本地记忆蒸馏）`，不覆写原有私有画像。
+
+### 调整与优化
+- **快轨实测与降级缓存隔离（`src/gemini.mjs`）**：`gemini-3.5-flash-lite` 快轨初稿实测 **`2.45s～2.53s`**（命中缓存 **`0ms`**），微调 **`1.36s～1.84s`**；熔断绕行或降级产出的预测结果不写入 `predictionCache`，保证主模型恢复或手动清冷却后立即探测主模型，不复用旧降级缓存。
+- **验证命令识别与大日志雷达扫描加固（`src/transcript.mjs`、`src/gemini.mjs`）**：扩展测试/构建命令识别（支持 `.cmd`/`.exe`、`node --check`、`dotnet test`、`python -m unittest`，排除 `git commit -m "fix pytest"`、`echo "npm test"` 等误判）；为雷达扫描补上 `512 KB` 尾读重试；微调降级至 `low` 思考模型时放宽输出预算至 `>= 2048` tokens，画像蒸馏遵循各思考档完整输出预算。
+- **窄屏布局、浅色对比度与交互竞态保护（`src/ui/index.html`、`src/ui/app.mjs`）**：压紧记忆抽屉蒸馏视图高度上限，保证 `380×680` 窄屏下所有横幅与抽屉同时展开时底部 6 键不被裁切；浅色主题雷达徽章升级至 WCAG AA 对比度（`warn 5.51:1`、`info 4.79:1`、`ok 5.89:1`）；规则追加落盘与抽屉开关解耦，快捷发送和草稿扩写自动取消在途微调，清空输入框同步清空撤回栈。
+
+### 修复
+- **修复同模型协议回退误报与执行中误判（`src/gemini.mjs`、`src/context-intel.mjs`）**：同模型由 `interactions` 退回 `generateContent` 不再误报跨模型熔断提示；对话执行中（`turnStatus === "running"`）修改文件显示中性 `已改动`，不提前误报 `未跑测`；修复超过 6 个修改文件或同名不同目录文件时雷达主文件标签错配的问题。
+- **修复空规则蒸馏与冷却态边界（`src/model-health.mjs`、`src/server.mjs`、`src/ui/app.mjs`）**：`app_apply_persona_rules` 收到空数组时不推进 `lastDistilledAt`；`app_distill_persona` 返回空规则时同步刷新 `lastDistilledAt` 与前端提示圆点；`cooldownMs === 0` 的非冷却类错误不再覆盖既有冷却记录。
+
 ## v0.6.1（2026-12-31）
 
 ### 修复

@@ -18,6 +18,18 @@
       --success: var(--color-text-success, #3fb950);
       --warning: var(--color-text-warning, #d29922);
       --danger: var(--color-text-danger, #f85149);
+      --warn-bg: rgba(210, 153, 34, 0.1);
+      --warn-border: rgba(210, 153, 34, 0.34);
+      --warn-badge-bg: rgba(210, 153, 34, 0.18);
+      --warn-badge-text: var(--warning);
+      --info-bg: rgba(56, 189, 248, 0.08);
+      --info-border: rgba(56, 189, 248, 0.28);
+      --info-badge-bg: rgba(56, 189, 248, 0.16);
+      --info-badge-text: var(--accent);
+      --ok-bg: rgba(63, 185, 80, 0.09);
+      --ok-border: rgba(63, 185, 80, 0.3);
+      --ok-badge-bg: rgba(63, 185, 80, 0.16);
+      --ok-badge-text: var(--success);
       --font-ui: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
     }
 
@@ -31,6 +43,21 @@
       --border-primary: var(--color-border-primary, rgba(31, 35, 40, 0.15));
       --accent: var(--color-ring-info, #0284c7);
       --accent-soft: rgba(2, 132, 199, 0.1);
+      --success: var(--color-text-success, #1a7f37);
+      --warning: var(--color-text-warning, #9a6700);
+      --danger: var(--color-text-danger, #cf222e);
+      --warn-bg: rgba(124, 82, 0, 0.05);
+      --warn-border: rgba(124, 82, 0, 0.28);
+      --warn-badge-bg: rgba(124, 82, 0, 0.1);
+      --warn-badge-text: #7c5200;
+      --info-bg: rgba(3, 105, 161, 0.05);
+      --info-border: rgba(3, 105, 161, 0.25);
+      --info-badge-bg: rgba(3, 105, 161, 0.1);
+      --info-badge-text: #0369a1;
+      --ok-bg: rgba(17, 99, 41, 0.05);
+      --ok-border: rgba(17, 99, 41, 0.26);
+      --ok-badge-bg: rgba(17, 99, 41, 0.1);
+      --ok-badge-text: #116329;
     }
 
     * {
@@ -159,9 +186,15 @@
       align-items: center;
       gap: 6px;
       min-width: 0;
+      flex: 1;
+    }
+
+    #status-text {
+      min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+      font-variant-numeric: tabular-nums;
     }
 
     .dot {
@@ -195,6 +228,17 @@
       50% { opacity: 0.32; }
     }
 
+    @media (prefers-reduced-motion: reduce) {
+      .dot.running,
+      .dot.loading {
+        animation: none;
+      }
+      .key-btn:active:not(:disabled),
+      .steer-chip:active:not(:disabled) {
+        transform: none;
+      }
+    }
+
     .status-right {
       display: flex;
       align-items: center;
@@ -203,11 +247,13 @@
     }
 
     .memory-badge {
+      position: relative;
       display: inline-flex;
       align-items: center;
-      gap: 3px;
+      gap: 4px;
       font-family: inherit;
       font-size: 10.5px;
+      font-variant-numeric: tabular-nums;
       padding: 1px 6px;
       border-radius: 999px;
       border: 1px solid var(--border-primary);
@@ -216,6 +262,15 @@
       cursor: pointer;
       white-space: nowrap;
       transition: border-color 0.12s, color 0.12s, background 0.12s;
+    }
+
+    .memory-badge.suggested::after {
+      content: "";
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--accent);
+      flex-shrink: 0;
     }
 
     .memory-badge:hover,
@@ -233,13 +288,18 @@
       border-radius: 8px;
       border: 1px solid var(--border-primary);
       background: var(--bg-secondary);
-      flex-shrink: 0;
-      max-height: 196px;
+      flex-shrink: 1;
+      min-height: 112px;
+      max-height: min(196px, 32vh);
       overflow: hidden;
     }
 
     .memory-drawer.open {
       display: flex;
+    }
+
+    .memory-drawer.open.distill-mode {
+      max-height: min(228px, 36vh);
     }
 
     .memory-drawer-bar {
@@ -249,8 +309,67 @@
       gap: 6px;
       font-size: 11px;
       color: var(--text-secondary);
-      padding-bottom: 4px;
+      padding-bottom: 5px;
       border-bottom: 1px solid var(--border-primary);
+      flex-shrink: 0;
+    }
+
+    .memory-summary-text {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .memory-drawer-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .distill-trigger-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 21px;
+      padding: 0 7px;
+      border-radius: 5px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 10.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: border-color 0.12s, color 0.12s, background 0.12s;
+    }
+
+    .distill-trigger-btn:hover:not(:disabled) {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .distill-trigger-btn.active {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .distill-trigger-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .distill-trigger-btn.suggested:not(.active)::after {
+      content: "";
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--accent);
       flex-shrink: 0;
     }
 
@@ -261,6 +380,7 @@
       cursor: pointer;
       color: var(--text-primary);
       user-select: none;
+      flex-shrink: 0;
     }
 
     .dual-toggle input {
@@ -274,7 +394,126 @@
       flex-direction: column;
       gap: 4px;
       overflow-y: auto;
+      scrollbar-width: thin;
       min-height: 0;
+    }
+
+    .memory-list[hidden] {
+      display: none;
+    }
+
+    .distill-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      min-height: 0;
+      flex: 1;
+    }
+
+    .distill-panel[hidden] {
+      display: none;
+    }
+
+    .distill-body {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      overflow-y: auto;
+      scrollbar-width: thin;
+      min-height: 0;
+      flex: 1;
+    }
+
+    .distill-status {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      padding: 10px 6px;
+      text-align: center;
+      line-height: 1.45;
+    }
+
+    .distill-status.error {
+      color: var(--danger);
+    }
+
+    .distill-rule-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 7px;
+      padding: 5px 7px;
+      border-radius: 6px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-primary);
+      cursor: pointer;
+      transition: border-color 0.12s, background 0.12s;
+    }
+
+    .distill-rule-item:hover {
+      border-color: var(--accent);
+    }
+
+    .distill-checkbox {
+      margin: 2px 0 0;
+      accent-color: var(--accent);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .distill-rule-content {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .distill-title {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-primary);
+      line-height: 1.3;
+    }
+
+    .distill-rule {
+      font-size: 11px;
+      font-weight: 400;
+      color: var(--text-primary);
+      line-height: 1.38;
+      word-break: break-word;
+    }
+
+    .distill-evidence {
+      font-size: 10px;
+      color: var(--text-secondary);
+      line-height: 1.3;
+      word-break: break-word;
+    }
+
+    .distill-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding-top: 5px;
+      border-top: 1px solid var(--border-primary);
+      flex-shrink: 0;
+    }
+
+    .distill-meta {
+      font-size: 10.5px;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .distill-footer-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
     }
 
     .memory-item {
@@ -390,6 +629,130 @@
       cursor: pointer;
       padding: 0 3px;
       line-height: 1;
+    }
+
+    .radar-strip {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      min-height: 27px;
+      padding: 3px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-secondary);
+      font-size: 11px;
+      flex-shrink: 0;
+    }
+
+    .radar-strip.visible {
+      display: flex;
+    }
+
+    .radar-strip.sev-warn {
+      border-color: var(--warn-border);
+      background: var(--warn-bg);
+    }
+
+    .radar-strip.sev-info {
+      border-color: var(--info-border);
+      background: var(--info-bg);
+    }
+
+    .radar-strip.sev-ok {
+      border-color: var(--ok-border);
+      background: var(--ok-bg);
+    }
+
+    .radar-left {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .radar-icon {
+      font-size: 11px;
+      line-height: 1;
+      flex-shrink: 0;
+    }
+
+    .radar-strip.sev-warn .radar-icon {
+      color: var(--warn-badge-text);
+    }
+
+    .radar-strip.sev-info .radar-icon {
+      color: var(--info-badge-text);
+    }
+
+    .radar-strip.sev-ok .radar-icon {
+      color: var(--ok-badge-text);
+    }
+
+    .radar-badge {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1px 5px;
+      border-radius: 4px;
+      line-height: 1.3;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .radar-strip.sev-warn .radar-badge {
+      background: var(--warn-badge-bg);
+      color: var(--warn-badge-text);
+    }
+
+    .radar-strip.sev-info .radar-badge {
+      background: var(--info-badge-bg);
+      color: var(--info-badge-text);
+    }
+
+    .radar-strip.sev-ok .radar-badge {
+      background: var(--ok-badge-bg);
+      color: var(--ok-badge-text);
+    }
+
+    .radar-summary {
+      flex: 1;
+      min-width: 0;
+      color: var(--text-primary);
+      font-size: 11px;
+      line-height: 1.35;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .radar-file-btn {
+      flex-shrink: 0;
+      max-width: 122px;
+      height: 20px;
+      padding: 0 6px;
+      border-radius: 5px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-primary);
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 10.5px;
+      line-height: 1;
+      cursor: pointer;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      transition: border-color 0.12s, color 0.12s, background 0.12s;
+    }
+
+    .radar-file-btn:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .radar-file-btn[hidden] {
+      display: none;
     }
 
     .link-btn {
@@ -553,6 +916,80 @@
       font-size: 10.5px;
       color: var(--text-secondary);
       gap: 6px;
+    }
+
+    .composer-label-row > span:first-child {
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+
+    .steer-bar {
+      display: none;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+
+    .steer-bar::-webkit-scrollbar {
+      display: none;
+    }
+
+    .steer-bar.visible {
+      display: flex;
+    }
+
+    .steer-chip {
+      height: 22px;
+      padding: 0 7px;
+      border-radius: 5px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-secondary);
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 500;
+      line-height: 1;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: border-color 0.12s, color 0.12s, background 0.12s, transform 0.06s;
+    }
+
+    .steer-chip:hover:not(:disabled) {
+      border-color: var(--accent);
+      color: var(--text-primary);
+      background: var(--bg-tertiary);
+    }
+
+    .steer-chip:active:not(:disabled) {
+      transform: translateY(1px);
+    }
+
+    .steer-chip.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .steer-chip:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .steer-chip.active:disabled {
+      opacity: 0.85;
+    }
+
+    .steer-chip.steer-undo {
+      margin-left: auto;
+      color: var(--text-primary);
+    }
+
+    .steer-chip[hidden] {
+      display: none;
     }
 
     textarea {
@@ -794,6 +1231,11 @@
       color: #ffffff;
     }
 
+    .mini-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
     .mini-btn.spacer {
       margin-right: auto;
       color: var(--text-secondary);
@@ -847,10 +1289,23 @@
           <input id="chk-dual-track" type="checkbox" checked />
           <span>⚡ 极速双轨</span>
         </label>
-        <span id="memory-summary-text"></span>
-        <button id="btn-close-memory" class="link-btn" type="button">收起</button>
+        <span id="memory-summary-text" class="memory-summary-text"></span>
+        <div class="memory-drawer-actions">
+          <button id="btn-distill" class="distill-trigger-btn" type="button" disabled title="累计满 8 条记忆即可提炼习惯">✨ 提炼习惯</button>
+          <button id="btn-close-memory" class="link-btn" type="button">收起</button>
+        </div>
       </div>
       <div id="memory-list" class="memory-list"></div>
+      <div id="distill-panel" class="distill-panel" hidden aria-label="习惯规则自蒸馏审查">
+        <div id="distill-body" class="distill-body"></div>
+        <div class="distill-footer">
+          <span id="distill-meta" class="distill-meta"></span>
+          <div class="distill-footer-actions">
+            <button id="btn-distill-back" class="mini-btn" type="button">返回列表</button>
+            <button id="btn-apply-distill" class="mini-btn primary" type="button" disabled>追加到画像</button>
+          </div>
+        </div>
+      </div>
     </div>
 
     <div id="upgrade-banner" class="upgrade-banner" role="status">
@@ -861,6 +1316,8 @@
       </div>
     </div>
 
+    <div id="radar-strip" class="radar-strip" role="status" aria-live="polite"></div>
+
     <div id="candidates-area" class="candidates-area" role="listbox" aria-label="候选下一句列表">
       <div class="empty-box">正在读取最近更新的顶层主对话…</div>
     </div>
@@ -869,6 +1326,14 @@
       <div class="composer-label-row">
         <span><code>Tab</code> / <code>Alt+1~4</code> 选句 · <code>Alt+Enter</code> 扩写/润色</span>
         <span id="toast-msg" class="toast"></span>
+      </div>
+      <div id="steer-bar" class="steer-bar" role="group" aria-label="快捷定向微调">
+        <button type="button" class="steer-chip" data-action="sharper" title="收紧语气，直指根因、边界与风险">更严</button>
+        <button type="button" class="steer-chip" data-action="shorter" title="压缩到原长一半以内，单句直给">缩一半</button>
+        <button type="button" class="steer-chip" data-action="add_verify" title="补齐验收标准、测试证据或最小改动边界">补验收</button>
+        <button type="button" class="steer-chip" data-action="bulletize" title="重排为 2~3 行编号要点">拆要点</button>
+        <button type="button" class="steer-chip" data-action="pushback" title="先按住节奏，重评前提或指出过度设计">唱反调</button>
+        <button id="btn-steer-undo" type="button" class="steer-chip steer-undo" hidden title="撤回上一次微调">↩ 撤回</button>
       </div>
       <textarea
         id="composer-input"

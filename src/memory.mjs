@@ -607,19 +607,75 @@ export function retrieveRelevantMemory(
 }
 
 /**
- * 计算本地近 N 轮预测命中率统计（纯本地，不上传）
+ * 筛选高信息密度样本用于画像自蒸馏（黄金钉选 > 用户改写 > 用户亲写 > 直接采纳 + 新近度）
+ */
+export function selectDistillationSamples(
+  memoryPath = DEFAULT_STYLE_MEMORY_PATH,
+  limit = 24
+) {
+  const entries = loadStyleMemory(memoryPath);
+  if (entries.length === 0 || limit <= 0) return [];
+
+  const maxCount = Math.max(1, Math.floor(Number(limit) || 24));
+  const scored = entries.map((entry, idx) => {
+    const recency = (idx + 1) / entries.length;
+    const pinnedScore = entry.pinned ? 3 : 0;
+    const outcomeScore =
+      entry.outcome === "edited_hit"
+        ? 2.5
+        : entry.outcome === "self_written"
+          ? 2
+          : 1;
+    return {
+      entry,
+      score: pinnedScore + outcomeScore + recency,
+    };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+
+  const picked = [];
+  const seenReplies = new Set();
+  for (const item of scored) {
+    const key = String(item.entry.userReply || "").trim().toLowerCase();
+    if (!key || seenReplies.has(key)) continue;
+    seenReplies.add(key);
+    picked.push(item.entry);
+    if (picked.length >= maxCount) break;
+  }
+  return picked;
+}
+
+/**
+ * 计算本地近 N 轮预测命中率统计及画像蒸馏就绪状态（纯本地，不上传）
  */
 export function computeMemoryStats(
   memoryPath = DEFAULT_STYLE_MEMORY_PATH,
-  recentWindow = 20
+  recentWindow = 20,
+  { lastDistilledAt = "" } = {}
 ) {
   const entries = loadStyleMemory(memoryPath);
   const recent = entries.slice(-recentWindow);
+  const parsedDistillMs =
+    typeof lastDistilledAt === "string" && lastDistilledAt.trim()
+      ? Date.parse(lastDistilledAt.trim())
+      : 0;
+  const distillCutoffMs = Number.isFinite(parsedDistillMs)
+    ? parsedDistillMs
+    : 0;
+
   let exactHits = 0;
   let editedHits = 0;
   let pinnedCount = 0;
+  let newSinceDistill = 0;
   for (const e of entries) {
     if (e.pinned) pinnedCount += 1;
+    const entryMs =
+      typeof e.ts === "string" && e.ts.trim() ? Date.parse(e.ts.trim()) : 0;
+    const validEntryMs = Number.isFinite(entryMs) ? entryMs : 0;
+    if (distillCutoffMs === 0 || validEntryMs > distillCutoffMs) {
+      newSinceDistill += 1;
+    }
   }
   for (const e of recent) {
     if (e.outcome === "exact_hit") exactHits += 1;
@@ -637,5 +693,8 @@ export function computeMemoryStats(
     exactHits,
     editedHits,
     hitRatePct,
+    newSinceDistill,
+    canDistill: entries.length >= 8,
+    distillSuggested: entries.length >= 10 && newSinceDistill >= 8,
   };
 }

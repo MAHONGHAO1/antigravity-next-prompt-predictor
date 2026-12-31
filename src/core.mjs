@@ -3,20 +3,30 @@ export {
   DEFAULT_PLUGIN_DATA_PERSONA_PATH,
   DEFAULT_TEMPLATE_PERSONA_PATH,
   DEFAULT_TEMPLATE_PERSONA_PATH as DEFAULT_PERSONA_PATH,
+  DISTILL_SECTION_HEADER,
   PROJECT_ROOT,
+  appendPersonaRules,
   ensurePersonaFile,
+  filterNovelPersonaRules,
   isPathInsideDir,
   resolveDataDirEnv,
   resolvePersonaPaths,
 } from "./persona.mjs";
 
 export {
+  createModelHealthTracker,
+  defaultModelHealth,
+} from "./model-health.mjs";
+
+export {
   DOMAIN_DEFINITIONS,
   buildDomainOverlayBlock,
+  buildLocalOpenLoopRadar,
   detectDialogueDomains,
   formatDomainLabels,
   formatWorkspaceGitLine,
   inspectWorkspaceGitState,
+  mergeOpenLoopRadar,
 } from "./context-intel.mjs";
 
 export {
@@ -28,6 +38,7 @@ export {
   extractAiClosingHook,
   extractLatestTurnExecutionSignals,
   extractRecentDialogueTurns,
+  inspectLatestTurnRadarInputs,
   inspectTranscriptSummary,
   isExplicitUserStep,
   isFinalPlannerResponseStep,
@@ -49,7 +60,9 @@ export {
   GEMINI_MODEL,
   LENGTH_MODE_OPTIONS,
   MODEL_OPTIONS,
+  STEER_ACTIONS,
   THINKING_LEVEL_OPTIONS,
+  distillPersonaSuggestions,
   normalizeCandidates,
   normalizeLengthMode,
   predictNextSentences,
@@ -57,6 +70,7 @@ export {
   resolveEffectiveThinkingLevel,
   resolveGeminiApiKey,
   resolveOutboundProxyUrl,
+  steerPromptText,
   supportsDualTrack,
 } from "./gemini.mjs";
 
@@ -74,6 +88,7 @@ export {
   recordStyleMemory,
   resolveMemoryPath,
   retrieveRelevantMemory,
+  selectDistillationSamples,
   togglePinStyleMemory,
 } from "./memory.mjs";
 

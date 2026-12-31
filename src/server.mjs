@@ -17,11 +17,17 @@ import {
   MODEL_OPTIONS,
   PROJECT_ROOT,
   THINKING_LEVEL_OPTIONS,
+  appendPersonaRules,
+  buildLocalOpenLoopRadar,
   computeMemoryStats,
+  defaultModelHealth,
   deleteStyleMemory,
+  distillPersonaSuggestions,
   ensurePersonaFile,
   getTranscriptPath,
+  inspectLatestTurnRadarInputs,
   inspectTranscriptSummary,
+  inspectWorkspaceGitState,
   listStyleMemoryEntries,
   listTopLevelConversations,
   loadUiPrefs,
@@ -33,6 +39,7 @@ import {
   resolvePersonaPaths,
   resolvePrefsPath,
   saveUiPrefs,
+  steerPromptText,
   togglePinStyleMemory,
 } from "./core.mjs";
 
@@ -187,7 +194,31 @@ async function buildPollState(
     config.defaultPersonaPath || DEFAULT_TEMPLATE_PERSONA_PATH
   );
   const prefs = loadUiPrefs(config.prefsPath);
-  const memoryStats = computeMemoryStats(config.memoryPath);
+  const memoryStats = computeMemoryStats(config.memoryPath, 20, {
+    lastDistilledAt: prefs.lastDistilledAt,
+  });
+
+  let radar = null;
+  if (activeConv?.id && activeConv.turnStatus !== "empty") {
+    const activeTranscriptPath = getTranscriptPath(
+      activeConv.id,
+      config.brainDir
+    );
+    const radarInputs = activeTranscriptPath
+      ? inspectLatestTurnRadarInputs(activeTranscriptPath)
+      : null;
+    if (radarInputs) {
+      const gitState = inspectWorkspaceGitState(
+        radarInputs.executionSignals?._rawPathsForGitOnly || []
+      );
+      radar = buildLocalOpenLoopRadar({
+        executionSignals: radarInputs.executionSignals,
+        gitState,
+        aiClosingHook: radarInputs.aiClosingHook,
+        turnStatus: activeConv.turnStatus || "ready",
+      });
+    }
+  }
 
   return {
     conversations,
@@ -202,6 +233,7 @@ async function buildPollState(
     lastCompletedPlannerStepIndex:
       activeConv?.lastCompletedPlannerStepIndex ?? null,
     turnStatus: activeConv?.turnStatus || "empty",
+    radar,
     hasApiKey: Boolean(resolveGeminiApiKey()),
     model: prefs.model,
     modelOptions: MODEL_OPTIONS,
@@ -239,7 +271,7 @@ export function createPredictorServer(customOpts = {}) {
   const server = new Server(
     {
       name: "next-prompt-predictor",
-      version: "0.6.1",
+      version: "0.7.0",
     },
     {
       capabilities: {
@@ -419,6 +451,9 @@ export function createPredictorServer(customOpts = {}) {
               dualTrack: {
                 type: "boolean",
               },
+              lastDistilledAt: {
+                type: "string",
+              },
               quickPhrases: {
                 type: "array",
                 items: {
@@ -489,6 +524,83 @@ export function createPredictorServer(customOpts = {}) {
               limit: { type: "number" },
             },
             required: ["action"],
+          },
+          annotations: {
+            readOnlyHint: false,
+          },
+          _meta: {
+            ui: {
+              visibility: ["app"],
+            },
+          },
+        },
+        {
+          name: "app_steer_prompt",
+          title: "1 秒定向微调输入框文本",
+          description:
+            "仅供侧边栏前端对当前输入框文本执行更严、缩一半、补验收、拆要点或唱反调的极速定向微调。",
+          inputSchema: {
+            type: "object",
+            properties: {
+              baseText: { type: "string" },
+              action: {
+                type: "string",
+                enum: [
+                  "sharper",
+                  "shorter",
+                  "add_verify",
+                  "bulletize",
+                  "pushback",
+                ],
+              },
+              conversationId: { type: "string" },
+            },
+            required: ["baseText", "action"],
+          },
+          annotations: {
+            readOnlyHint: true,
+          },
+          _meta: {
+            ui: {
+              visibility: ["app"],
+            },
+          },
+        },
+        {
+          name: "app_distill_persona",
+          title: "从本机记忆提炼画像习惯规则",
+          description:
+            "仅供侧边栏记忆抽屉对比本地采纳/改写/亲写样本与当前画像，生成 2～4 条非重复规则建议。",
+          inputSchema: {
+            type: "object",
+            properties: {
+              model: { type: "string" },
+              thinkingLevel: { type: "string" },
+            },
+          },
+          annotations: {
+            readOnlyHint: true,
+          },
+          _meta: {
+            ui: {
+              visibility: ["app"],
+            },
+          },
+        },
+        {
+          name: "app_apply_persona_rules",
+          title: "原子追加勾选规则到私有画像",
+          description:
+            "仅供侧边栏记忆抽屉将用户勾选的习惯规则去重并原子追加至 persona_prompt.md 末尾专属小节。",
+          inputSchema: {
+            type: "object",
+            properties: {
+              rules: {
+                type: "array",
+                items: { type: "string" },
+              },
+            },
+            required: ["rules"],
           },
           annotations: {
             readOnlyHint: false,
@@ -588,6 +700,7 @@ export function createPredictorServer(customOpts = {}) {
           defaultPersonaPath:
             config.defaultPersonaPath || DEFAULT_TEMPLATE_PERSONA_PATH,
           memoryPath: config.memoryPath,
+          lastDistilledAt: prefs.lastDistilledAt,
           model: requestedModel,
           thinkingLevel: requestedThinking,
           lengthMode: requestedLengthMode,
@@ -617,10 +730,17 @@ export function createPredictorServer(customOpts = {}) {
             typeof args.lengthMode === "string" ? args.lengthMode : undefined,
           dualTrack:
             typeof args.dualTrack === "boolean" ? args.dualTrack : undefined,
+          lastDistilledAt:
+            typeof args.lastDistilledAt === "string"
+              ? args.lastDistilledAt
+              : undefined,
           quickPhrases: Array.isArray(args.quickPhrases)
             ? args.quickPhrases
             : undefined,
         });
+        if (typeof args.model === "string" && args.model.trim()) {
+          defaultModelHealth.clearModelCooldown(saved.model);
+        }
         return {
           content: [{ type: "text", text: "saved" }],
           structuredContent: {
@@ -631,6 +751,7 @@ export function createPredictorServer(customOpts = {}) {
       }
 
       if (toolName === "app_record_feedback") {
+        const prefs = loadUiPrefs(config.prefsPath);
         const rec = recordStyleMemory(config.memoryPath, {
           conversationId:
             typeof args.conversationId === "string" ? args.conversationId : "",
@@ -646,17 +767,21 @@ export function createPredictorServer(customOpts = {}) {
           domains: Array.isArray(args.domains) ? args.domains : [],
           pinned: Boolean(args.pinned),
         });
+        const memoryStats = computeMemoryStats(config.memoryPath, 20, {
+          lastDistilledAt: prefs.lastDistilledAt,
+        });
         return {
           content: [{ type: "text", text: "recorded" }],
           structuredContent: {
             kind: "feedback_recorded",
             recorded: Boolean(rec.recorded),
-            memoryStats: rec.stats,
+            memoryStats,
           },
         };
       }
 
       if (toolName === "app_manage_memory") {
+        const prefs = loadUiPrefs(config.prefsPath);
         const action = typeof args.action === "string" ? args.action.trim() : "list";
         const id = typeof args.id === "string" ? args.id.trim() : "";
         const limit =
@@ -665,6 +790,9 @@ export function createPredictorServer(customOpts = {}) {
             : 25;
         if (action === "pin") {
           const out = togglePinStyleMemory(config.memoryPath, id);
+          const memoryStats = computeMemoryStats(config.memoryPath, 20, {
+            lastDistilledAt: prefs.lastDistilledAt,
+          });
           return {
             content: [{ type: "text", text: out.ok ? "pinned" : out.error || "noop" }],
             structuredContent: {
@@ -672,19 +800,22 @@ export function createPredictorServer(customOpts = {}) {
               ok: out.ok,
               error: out.error || "",
               entries: out.entries,
-              memoryStats: out.stats,
+              memoryStats,
             },
           };
         }
         if (action === "delete") {
           const out = deleteStyleMemory(config.memoryPath, id);
+          const memoryStats = computeMemoryStats(config.memoryPath, 20, {
+            lastDistilledAt: prefs.lastDistilledAt,
+          });
           return {
             content: [{ type: "text", text: out.ok ? "deleted" : "noop" }],
             structuredContent: {
               kind: "memory_list",
               ok: out.ok,
               entries: out.entries,
-              memoryStats: out.stats,
+              memoryStats,
             },
           };
         }
@@ -694,7 +825,100 @@ export function createPredictorServer(customOpts = {}) {
             kind: "memory_list",
             ok: true,
             entries: listStyleMemoryEntries(config.memoryPath, limit),
-            memoryStats: computeMemoryStats(config.memoryPath),
+            memoryStats: computeMemoryStats(config.memoryPath, 20, {
+              lastDistilledAt: prefs.lastDistilledAt,
+            }),
+          },
+        };
+      }
+
+      if (toolName === "app_steer_prompt") {
+        const baseText =
+          typeof args.baseText === "string" ? args.baseText : "";
+        const action = typeof args.action === "string" ? args.action.trim() : "";
+        const conversationId =
+          typeof args.conversationId === "string"
+            ? args.conversationId.trim()
+            : "";
+        const steered = await steerPromptText({
+          baseText,
+          action,
+          conversationId,
+          brainDir: config.brainDir,
+          personaPath: config.personaPath,
+          defaultPersonaPath:
+            config.defaultPersonaPath || DEFAULT_TEMPLATE_PERSONA_PATH,
+        });
+        return {
+          content: [{ type: "text", text: "steered" }],
+          structuredContent: {
+            kind: "steer_result",
+            ...steered,
+          },
+        };
+      }
+
+      if (toolName === "app_distill_persona") {
+        const prefs = loadUiPrefs(config.prefsPath);
+        const requestedModel =
+          typeof args.model === "string" && args.model.trim()
+            ? args.model.trim()
+            : prefs.model;
+        const requestedThinking =
+          typeof args.thinkingLevel === "string" && args.thinkingLevel.trim()
+            ? args.thinkingLevel.trim()
+            : prefs.thinkingLevel;
+        const distilled = await distillPersonaSuggestions({
+          personaPath: config.personaPath,
+          defaultPersonaPath:
+            config.defaultPersonaPath || DEFAULT_TEMPLATE_PERSONA_PATH,
+          memoryPath: config.memoryPath,
+          model: requestedModel,
+          thinkingLevel: requestedThinking,
+        });
+        let memoryStats = null;
+        if (Array.isArray(distilled.rules) && distilled.rules.length === 0) {
+          const savedPrefs = saveUiPrefs(config.prefsPath, {
+            lastDistilledAt: new Date().toISOString(),
+          });
+          memoryStats = computeMemoryStats(config.memoryPath, 20, {
+            lastDistilledAt: savedPrefs.lastDistilledAt,
+          });
+        }
+        return {
+          content: [{ type: "text", text: "distilled" }],
+          structuredContent: {
+            kind: "distill_result",
+            ...distilled,
+            ...(memoryStats ? { memoryStats } : {}),
+          },
+        };
+      }
+
+      if (toolName === "app_apply_persona_rules") {
+        const rules = Array.isArray(args.rules) ? args.rules : [];
+        const applied = appendPersonaRules(
+          config.personaPath,
+          rules,
+          config.defaultPersonaPath || DEFAULT_TEMPLATE_PERSONA_PATH
+        );
+        let prefs = loadUiPrefs(config.prefsPath);
+        if (applied.addedCount > 0 || applied.skippedCount > 0) {
+          prefs = saveUiPrefs(config.prefsPath, {
+            lastDistilledAt: new Date().toISOString(),
+          });
+        }
+        const memoryStats = computeMemoryStats(config.memoryPath, 20, {
+          lastDistilledAt: prefs.lastDistilledAt,
+        });
+        return {
+          content: [{ type: "text", text: "applied" }],
+          structuredContent: {
+            kind: "persona_rules_applied",
+            addedCount: applied.addedCount,
+            skippedCount: applied.skippedCount,
+            addedRules: applied.addedRules,
+            memoryStats,
           },
         };
       }

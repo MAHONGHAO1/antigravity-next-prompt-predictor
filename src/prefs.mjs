@@ -92,6 +92,7 @@ function cloneUiPrefs(prefs) {
     lengthMode: prefs.lengthMode,
     dualTrack: prefs.dualTrack,
     quickPhrases: prefs.quickPhrases.map((p) => ({ ...p })),
+    lastDistilledAt: prefs.lastDistilledAt || "",
   };
 }
 
@@ -188,6 +189,14 @@ function normalizeLengthModePref(rawMode) {
   return DEFAULT_LENGTH_MODE;
 }
 
+function normalizeLastDistilledAt(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s || s.length > 64) return "";
+  const ts = Date.parse(s);
+  if (!Number.isFinite(ts)) return "";
+  return /^\d{4}-\d{2}-\d{2}T/.test(s) ? s : new Date(ts).toISOString();
+}
+
 export function loadUiPrefs(prefsPath = DEFAULT_UI_PREFS_PATH) {
   const defaults = {
     model: GEMINI_MODEL,
@@ -195,6 +204,7 @@ export function loadUiPrefs(prefsPath = DEFAULT_UI_PREFS_PATH) {
     lengthMode: DEFAULT_LENGTH_MODE,
     dualTrack: true,
     quickPhrases: DEFAULT_QUICK_PHRASES.map((p) => ({ ...p })),
+    lastDistilledAt: "",
   };
 
   if (!prefsPath) {
@@ -254,6 +264,7 @@ export function loadUiPrefs(prefsPath = DEFAULT_UI_PREFS_PATH) {
       dualTrack:
         typeof parsed.dualTrack === "boolean" ? parsed.dualTrack : true,
       quickPhrases,
+      lastDistilledAt: normalizeLastDistilledAt(parsed.lastDistilledAt),
     };
 
     setUiPrefsCache(resolvedPath, {
@@ -297,6 +308,10 @@ export function saveUiPrefs(prefsPath = DEFAULT_UI_PREFS_PATH, partial = {}) {
       partial && Array.isArray(partial.quickPhrases)
         ? normalizeQuickPhrases(partial.quickPhrases)
         : current.quickPhrases,
+    lastDistilledAt:
+      partial && typeof partial.lastDistilledAt === "string"
+        ? normalizeLastDistilledAt(partial.lastDistilledAt)
+        : current.lastDistilledAt,
   };
 
   const resolvedPath = path.resolve(prefsPath);

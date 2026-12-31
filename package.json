@@ -1,10 +1,10 @@
 {
   "name": "antigravity-next-prompt-predictor",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "license": "MIT",
   "private": false,
   "type": "module",
-  "description": "Antigravity aux_pane MCP App plugin with concurrent fast+deep dual-track predictions, interaction lock, multi-domain routing, read-only Git state, pinnable private Few-Shot memory, long-draft polishing, and a 6-key quick keypad.",
+  "description": "Antigravity aux_pane MCP App plugin with 0ms open-loop radar, 1-row micro-steer strip, adaptive circuit-breaker model routing, local taste distillation, concurrent fast+deep dual-track predictions, read-only Git state, and a 6-key quick keypad.",
   "homepage": "https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor",
   "repository": {
     "type": "git",

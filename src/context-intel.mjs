@@ -1,5 +1,7 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
 
 export const DOMAIN_DEFINITIONS = {
@@ -309,4 +311,218 @@ export function formatWorkspaceGitLine(gitState) {
   if (gitState.ahead > 0) parts.push(`领先远端 ${gitState.ahead} 个提交`);
   if (gitState.behind > 0) parts.push(`落后远端 ${gitState.behind} 个提交`);
   return `工作区 Git 态势：${parts.join("，")}`;
+}
+
+const RADAR_DECISION_HOOK_RE =
+  /[？?]|要不要|是否|拍板|确认一下|选哪|A\s*还是\s*B|更倾向/i;
+const RADAR_SENSITIVE_FILE_RE =
+  /(?:^\.env(?:\.|$)|credentials?|secrets?|id_rsa|id_ed25519|\.(?:pem|key|p12|pfx|kdbx)$|个人背景档案|token.*\.json$)/i;
+const RADAR_OS_USER_LOWER = (() => {
+  try {
+    return String(os.userInfo().username || "").toLowerCase();
+  } catch {
+    return "";
+  }
+})();
+
+function deriveSafePrimaryFileLabel(rawAbsPath) {
+  const normalized = String(rawAbsPath || "")
+    .replace(/\\/g, "/")
+    .replace(/\/+/g, "/");
+  const segments = normalized
+    .split("/")
+    .map((s) => s.trim())
+    .filter(
+      (s) => Boolean(s) && s !== "." && s !== ".." && !/^[a-z]:$/i.test(s)
+    );
+  if (segments.length === 0) return path.basename(String(rawAbsPath || ""));
+  const leaf = segments[segments.length - 1];
+  if (segments.length >= 2) {
+    const parent = segments[segments.length - 2];
+    const grandParent = segments.length >= 3 ? segments[segments.length - 3] : "";
+    const parentIsSensitiveOrUser =
+      /^(?:users|home|appdata|temp|tmp|program files|desktop|documents|downloads)$/i.test(
+        parent
+      ) ||
+      /^(?:users|home)$/i.test(grandParent) ||
+      (RADAR_OS_USER_LOWER && parent.toLowerCase() === RADAR_OS_USER_LOWER);
+    if (!parentIsSensitiveOrUser) {
+      return `${parent}/${leaf}`;
+    }
+  }
+  return leaf;
+}
+
+function resolvePrimaryRadarFile(executionSignals, editedFiles) {
+  const rawUiPaths = Array.isArray(executionSignals?._editedRawPathsForUiOnly)
+    ? executionSignals._editedRawPathsForUiOnly
+    : [];
+  for (const raw of rawUiPaths) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed || !path.isAbsolute(trimmed)) continue;
+    const leaf = path.basename(trimmed);
+    if (!leaf || RADAR_SENSITIVE_FILE_RE.test(leaf)) continue;
+    try {
+      const st = fs.statSync(trimmed);
+      if (!st.isFile()) continue;
+      const normP = trimmed.replace(/\\/g, "/").toLowerCase();
+      const matchedLabel = editedFiles.find((f) => {
+        const normF = String(f || "").replace(/\\/g, "/").toLowerCase();
+        return Boolean(normF) && (normP.endsWith(`/${normF}`) || normP === normF);
+      });
+      return {
+        primaryFileLabel: matchedLabel || deriveSafePrimaryFileLabel(trimmed),
+        primaryFileUri: pathToFileURL(path.resolve(trimmed)).href,
+      };
+    } catch {
+      // 文件不存在或不可读时继续检查下一条候选路径
+    }
+  }
+  return { primaryFileLabel: "", primaryFileUri: "" };
+}
+
+/**
+ * 0ms 本地闭环雷达：基于执行信号、Git 态势与 AI 结尾钩子输出唯一 1 条客观诊断
+ */
+export function buildLocalOpenLoopRadar({
+  executionSignals = null,
+  gitState = null,
+  aiClosingHook = "",
+  turnStatus = "ready",
+} = {}) {
+  if (turnStatus === "empty") return null;
+
+  const hadToolError = Boolean(executionSignals?.hadToolError);
+  const editedFiles = Array.isArray(executionSignals?.editedFiles)
+    ? executionSignals.editedFiles.filter(
+        (f) => typeof f === "string" && f.trim()
+      )
+    : [];
+  const ranVerifyCommand = Boolean(executionSignals?.ranVerifyCommand);
+  const hasPendingSteps = Boolean(executionSignals?.hasPendingSteps);
+  const hookText = String(aiClosingHook || "").trim();
+  const dirtyCount = Number(gitState?.dirtyCount) || 0;
+  const ahead = Number(gitState?.ahead) || 0;
+
+  let hit = null;
+  if (hadToolError) {
+    hit = {
+      severity: "warn",
+      badge: "有报错",
+      summary: "本轮工具执行出现异常，建议先核查根因或日志",
+    };
+  } else if (
+    turnStatus === "ready" &&
+    editedFiles.length > 0 &&
+    !ranVerifyCommand
+  ) {
+    hit = {
+      severity: "warn",
+      badge: "未跑测",
+      summary: `本轮改了 ${editedFiles.length} 个文件，未见测试或构建验证`,
+    };
+  } else if (hasPendingSteps) {
+    hit = {
+      severity: "info",
+      badge: "待闭环",
+      summary: "任务清单仍有未完成步骤待推进",
+    };
+  } else if (turnStatus === "ready" && RADAR_DECISION_HOOK_RE.test(hookText)) {
+    hit = {
+      severity: "info",
+      badge: "待拍板",
+      summary: "AI 结尾抛出待确认项，等你拍板方向",
+    };
+  } else if (editedFiles.length > 0 && ranVerifyCommand) {
+    hit = {
+      severity: "ok",
+      badge: "已验证",
+      summary:
+        dirtyCount > 0
+          ? `改了 ${editedFiles.length} 个文件且已验证，工作区 ${dirtyCount} 处未提交`
+          : `本轮改了 ${editedFiles.length} 个文件且已执行验证`,
+    };
+  } else if (ahead > 0 && dirtyCount === 0) {
+    hit = {
+      severity: "info",
+      badge: "待推送",
+      summary: `工作区已干净，本地领先远端 ${ahead} 个提交`,
+    };
+  } else if (editedFiles.length > 0) {
+    hit = {
+      severity: "ok",
+      badge: "已改动",
+      summary: `本轮修改了 ${editedFiles.length} 个文件`,
+    };
+  }
+
+  if (!hit) return null;
+
+  const { primaryFileLabel, primaryFileUri } = resolvePrimaryRadarFile(
+    executionSignals,
+    editedFiles
+  );
+
+  return {
+    severity: hit.severity,
+    badge: hit.badge,
+    summary: hit.summary,
+    detail: "",
+    source: "local",
+    primaryFileLabel,
+    primaryFileUri,
+  };
+}
+
+function cleanRadarNoteText(rawNote) {
+  let clean = String(rawNote ?? "")
+    .replace(/\r?\n+/g, " ")
+    .replace(/\*\*/g, "")
+    .replace(/`/g, "")
+    .replace(/^\s*[-*•]+\s*/, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^["'“”「」]+|["'“”「」]+$/g, "")
+    .trim();
+  if (!clean) return "";
+  if (clean.length > 32) {
+    clean = `${clean.slice(0, 31).trimEnd()}…`;
+  }
+  return clean;
+}
+
+/**
+ * 合并本地规则雷达与模型可选精简 radarNote（本地硬告警 warn 永不被模型弱文本冲淡）
+ */
+export function mergeOpenLoopRadar(localRadar, modelRadarNote = "") {
+  const cleanNote = cleanRadarNoteText(modelRadarNote);
+  if (!cleanNote) {
+    return localRadar ? { ...localRadar } : null;
+  }
+
+  if (localRadar?.severity === "warn") {
+    return {
+      severity: "warn",
+      badge: localRadar.badge,
+      summary: localRadar.summary,
+      detail: cleanNote,
+      source: "hybrid",
+      primaryFileLabel: localRadar.primaryFileLabel || "",
+      primaryFileUri: localRadar.primaryFileUri || "",
+    };
+  }
+
+  return {
+    severity: localRadar?.severity || "info",
+    badge: localRadar?.badge || "本轮要点",
+    summary: cleanNote,
+    detail:
+      localRadar?.summary && localRadar.summary !== cleanNote
+        ? localRadar.summary
+        : "",
+    source: "hybrid",
+    primaryFileLabel: localRadar?.primaryFileLabel || "",
+    primaryFileUri: localRadar?.primaryFileUri || "",
+  };
 }

@@ -5,6 +5,15 @@ import {
 } from "@modelcontextprotocol/ext-apps/app-with-deps";
 
 const POLL_INTERVAL_MS = 2500;
+const MAX_STEER_HISTORY = 5;
+
+const STEER_ACTION_LABELS = {
+  sharper: "更严",
+  shorter: "缩一半",
+  add_verify: "补验收",
+  bulletize: "拆要点",
+  pushback: "唱反调",
+};
 
 const FALLBACK_MODEL_OPTIONS = [
   {
@@ -103,13 +112,25 @@ const elMemoryBadge = document.getElementById("memory-badge");
 const elMemoryDrawer = document.getElementById("memory-drawer");
 const elChkDualTrack = document.getElementById("chk-dual-track");
 const elMemorySummaryText = document.getElementById("memory-summary-text");
+const elBtnDistill = document.getElementById("btn-distill");
 const elBtnCloseMemory = document.getElementById("btn-close-memory");
 const elMemoryList = document.getElementById("memory-list");
+const elDistillPanel = document.getElementById("distill-panel");
+const elDistillBody = document.getElementById("distill-body");
+const elDistillMeta = document.getElementById("distill-meta");
+const elBtnDistillBack = document.getElementById("btn-distill-back");
+const elBtnApplyDistill = document.getElementById("btn-apply-distill");
 const elUpgradeBanner = document.getElementById("upgrade-banner");
 const elUpgradeText = document.getElementById("upgrade-text");
 const elBtnApplyDeep = document.getElementById("btn-apply-deep");
 const elBtnDismissDeep = document.getElementById("btn-dismiss-deep");
+const elRadarStrip = document.getElementById("radar-strip");
 const elCandidates = document.getElementById("candidates-area");
+const elSteerBar = document.getElementById("steer-bar");
+const elBtnSteerUndo = document.getElementById("btn-steer-undo");
+const elSteerActionBtns = elSteerBar
+  ? [...elSteerBar.querySelectorAll(".steer-chip[data-action]")]
+  : [];
 const elInput = document.getElementById("composer-input");
 const elGuardBanner = document.getElementById("guard-banner");
 const elGuardText = document.getElementById("guard-text");
@@ -121,7 +142,7 @@ const elKeypadEditor = document.getElementById("keypad-editor");
 const elBtnEditKeypad = document.getElementById("btn-edit-keypad");
 const elToast = document.getElementById("toast-msg");
 
-// 会话级内存缓存（上限 24 会话）：禁止使用 localStorage（sandbox srcdoc iframe 透明源会抛 SecurityError）
+// 会话级内存缓存（上限 24 会话）：严禁依赖浏览器持久化存储（sandbox srcdoc iframe 透明源会抛 SecurityError）
 const sessionCache = new Map();
 const MAX_SESSION_CACHE_ENTRIES = 24;
 
@@ -163,6 +184,20 @@ const state = {
   memoryStats: null,
   memoryDrawerOpen: false,
   memoryEntries: [],
+  localRadar: null,
+  predictionRadar: null,
+  predictionRadarStep: null,
+  steerInFlight: false,
+  steerActiveAction: "",
+  steerHistory: [],
+  distillViewOpen: false,
+  distillInFlight: false,
+  distillApplyInFlight: false,
+  distillError: "",
+  distillRules: [],
+  distillSelectedIds: new Set(),
+  distillSampleCount: 0,
+  distillMetaText: "",
   quickPhrases: DEFAULT_QUICK_PHRASES.map((p) => ({ ...p })),
   prefsHydrated: false,
   keypadEditorOpen: false,
@@ -207,6 +242,8 @@ let inFlightIsDraft = false;
 let latestPrefsSaveSeq = 0;
 let inFlightPrefsSaves = 0;
 let latestSelectorChangeSeq = 0;
+let latestSteerSeq = 0;
+let latestDistillSeq = 0;
 let lastSelectSig = "";
 let selectDirty = false;
 let lastModelSelectSig = "";
@@ -221,6 +258,9 @@ let lastGuardSig = "";
 let lastMemoryBadgeSig = "";
 let lastMemoryDrawerSig = "";
 let lastMemoryListSig = "";
+let lastRadarSig = "";
+let lastSteerSig = "";
+let lastDistillSig = "";
 
 function showToast(msg, durationMs = 2400) {
   if (toastTimer) clearTimeout(toastTimer);
@@ -285,8 +325,22 @@ function cancelInFlightPrediction() {
   renderUpgradeBanner();
 }
 
+function cancelInFlightSteer() {
+  latestSteerSeq += 1;
+  if (state.steerInFlight || state.steerActiveAction) {
+    state.steerInFlight = false;
+    state.steerActiveAction = "";
+    renderSteerBar();
+  }
+}
+
 function restoreSessionCache(conversationId) {
   cancelInFlightPrediction();
+  cancelInFlightSteer();
+  state.steerHistory = [];
+  state.predictionRadar = null;
+  state.predictionRadarStep = null;
+  state.fallbackNotice = "";
 
   const cached = conversationId ? sessionCache.get(conversationId) : null;
   if (cached) {
@@ -467,6 +521,218 @@ function updateComposerControls() {
     const disabled = state.sendInFlight || !state.connected || !guard.canDirectSend;
     if (btn.disabled !== disabled) btn.disabled = disabled;
   });
+
+  renderSteerBar();
+}
+
+function getActiveRadar() {
+  if (
+    state.predictionRadar &&
+    state.turnStatus !== "running" &&
+    (typeof state.latestReadyPlannerStepIndex !== "number" ||
+      typeof state.predictionRadarStep !== "number" ||
+      state.predictionRadarStep === state.latestReadyPlannerStepIndex)
+  ) {
+    return state.predictionRadar;
+  }
+  return state.localRadar || null;
+}
+
+function renderRadar() {
+  if (!elRadarStrip) return;
+  const radar = getActiveRadar();
+  const sig = radar
+    ? JSON.stringify([
+        radar.severity || "info",
+        radar.badge || "",
+        radar.summary || "",
+        radar.detail || "",
+        radar.source || "",
+        radar.primaryFileLabel || "",
+        radar.primaryFileUri || "",
+      ])
+    : "null";
+  if (sig === lastRadarSig) return;
+  lastRadarSig = sig;
+
+  if (!radar) {
+    elRadarStrip.className = "radar-strip";
+    elRadarStrip.title = "";
+    elRadarStrip.replaceChildren();
+    return;
+  }
+
+  const sev =
+    radar.severity === "warn" || radar.severity === "ok"
+      ? radar.severity
+      : "info";
+  const iconText = sev === "warn" ? "⚠" : sev === "ok" ? "✓" : "⚡";
+  const summaryText = String(radar.summary || "").trim();
+  const detailText = String(radar.detail || "").trim();
+  const fullTooltip = detailText
+    ? `${summaryText}\n${detailText}`
+    : summaryText;
+
+  elRadarStrip.className = `radar-strip visible sev-${sev}`;
+  elRadarStrip.title = fullTooltip;
+
+  const left = document.createElement("div");
+  left.className = "radar-left";
+
+  const icon = document.createElement("span");
+  icon.className = "radar-icon";
+  icon.setAttribute("aria-hidden", "true");
+  icon.textContent = iconText;
+
+  const badge = document.createElement("span");
+  badge.id = "radar-badge";
+  badge.className = "radar-badge";
+  badge.textContent = String(radar.badge || "提示").trim();
+
+  const summary = document.createElement("span");
+  summary.id = "radar-summary";
+  summary.className = "radar-summary";
+  summary.textContent = summaryText;
+  summary.title = fullTooltip;
+
+  left.append(icon, badge, summary);
+
+  const fileUri = String(radar.primaryFileUri || "").trim();
+  const fileLabel =
+    String(radar.primaryFileLabel || "").trim() ||
+    (fileUri ? fileUri.split("/").pop() || "文件" : "");
+
+  const fileBtn = document.createElement("button");
+  fileBtn.id = "radar-file-btn";
+  fileBtn.type = "button";
+  fileBtn.className = "radar-file-btn";
+  if (fileUri && fileLabel) {
+    fileBtn.hidden = false;
+    fileBtn.textContent = `${fileLabel} ↗`;
+    fileBtn.title = `在侧边栏打开 ${fileLabel}`;
+    fileBtn.addEventListener("click", () => {
+      void openAuxFileUri(fileUri, fileLabel, fileUri);
+    });
+  } else {
+    fileBtn.hidden = true;
+    fileBtn.textContent = "";
+  }
+
+  elRadarStrip.replaceChildren(left, fileBtn);
+}
+
+function renderSteerBar() {
+  if (!elSteerBar) return;
+  const hasText = elInput.value.trim().length > 0;
+  const canSteer =
+    state.connected &&
+    state.hasServerToolsCap &&
+    !state.steerInFlight &&
+    !state.sendInFlight;
+  const undoCount = state.steerHistory.length;
+  const sig = `${hasText ? "1" : "0"}|${state.steerInFlight ? "1" : "0"}|${state.steerActiveAction}|${canSteer ? "1" : "0"}|${undoCount}`;
+  if (sig === lastSteerSig) return;
+  lastSteerSig = sig;
+
+  elSteerBar.classList.toggle("visible", hasText);
+
+  for (const btn of elSteerActionBtns) {
+    const action = btn.dataset.action || "";
+    const isActive = state.steerInFlight && state.steerActiveAction === action;
+    btn.classList.toggle("active", isActive);
+    btn.disabled = !canSteer;
+  }
+
+  if (elBtnSteerUndo) {
+    const hideUndo = undoCount === 0;
+    if (elBtnSteerUndo.hidden !== hideUndo) {
+      elBtnSteerUndo.hidden = hideUndo;
+    }
+    const disableUndo = state.steerInFlight || state.sendInFlight || hideUndo;
+    if (elBtnSteerUndo.disabled !== disableUndo) {
+      elBtnSteerUndo.disabled = disableUndo;
+    }
+    elBtnSteerUndo.title = hideUndo
+      ? "撤回上一次微调"
+      : `撤回上一次微调（可撤回 ${undoCount} 步）`;
+  }
+}
+
+async function triggerSteer(action) {
+  if (!action || !state.connected || !state.hasServerToolsCap) return;
+  if (state.steerInFlight || state.sendInFlight) return;
+  const baseText = elInput.value.trim();
+  if (!baseText) return;
+
+  markUserInteracted();
+  const reqSeq = ++latestSteerSeq;
+  const prevRawText = elInput.value;
+  const startConvId = state.activeConversationId || "";
+
+  state.steerInFlight = true;
+  state.steerActiveAction = action;
+  renderSteerBar();
+
+  try {
+    const args = { baseText, action };
+    if (startConvId) args.conversationId = startConvId;
+    const res = await app.callServerTool({
+      name: "app_steer_prompt",
+      arguments: args,
+    });
+    if (reqSeq !== latestSteerSeq) return;
+    if ((state.activeConversationId || "") !== startConvId) return;
+
+    const sc = res?.structuredContent;
+    const nextText = String(sc?.text || "").trim();
+    if (res?.isError || !nextText) {
+      const errMsg =
+        sc?.error || res?.content?.[0]?.text || "微调失败，请重试";
+      showToast(errMsg, 2800);
+      return;
+    }
+
+    if (state.steerHistory.length >= MAX_STEER_HISTORY) {
+      state.steerHistory.shift();
+    }
+    state.steerHistory.push(prevRawText);
+
+    elInput.value = nextText;
+    saveCurrentSessionCache();
+
+    const actionLabel =
+      sc?.actionLabel || STEER_ACTION_LABELS[action] || action;
+    const sec =
+      typeof sc?.durationMs === "number" && sc.durationMs > 0
+        ? ` (${(sc.durationMs / 1000).toFixed(1)}s)`
+        : "";
+    showToast(`已微调：${actionLabel}${sec}`);
+  } catch (err) {
+    if (reqSeq === latestSteerSeq) {
+      showToast(`微调异常：${err?.message || String(err)}`, 2800);
+    }
+  } finally {
+    if (reqSeq === latestSteerSeq) {
+      state.steerInFlight = false;
+      state.steerActiveAction = "";
+      renderSteerBar();
+      updateComposerControls();
+    }
+  }
+}
+
+function undoSteer() {
+  cancelInFlightSteer();
+  if (state.steerHistory.length === 0) return;
+  const prevText = state.steerHistory.pop();
+  elInput.value = typeof prevText === "string" ? prevText : "";
+  saveCurrentSessionCache();
+  renderSteerBar();
+  updateComposerControls();
+  elInput.focus();
+  const end = elInput.value.length;
+  elInput.setSelectionRange(end, end);
+  showToast("已撤回上一次微调");
 }
 
 function renderModelSelect() {
@@ -584,49 +850,392 @@ function renderLengthSelect() {
   elLengthSelect.value = state.lengthMode;
 }
 
+function getMemoryDistillStatus() {
+  const s = state.memoryStats;
+  const total = Number(s?.total || 0);
+  const canDistill =
+    typeof s?.canDistill === "boolean" ? s.canDistill : total >= 8;
+  const distillSuggested = Boolean(s?.distillSuggested);
+  const newSinceDistill = Number(s?.newSinceDistill || 0);
+  return { total, canDistill, distillSuggested, newSinceDistill };
+}
+
 function renderMemoryBadge() {
   if (!elMemoryBadge) return;
   const stats = state.memoryStats;
+  const { distillSuggested } = getMemoryDistillStatus();
   let text = "记忆";
   if (stats && stats.recentCount >= 3) {
     text = `记忆 · 命中 ${stats.hitRatePct}%`;
   } else if (stats && stats.total > 0) {
     text = `记忆 ${stats.total}`;
   }
+  const suggestTip = distillSuggested ? " · 有新习惯可提炼" : "";
   const title = stats
-    ? `点击展开记忆与双轨设置（共 ${stats.total} 条 · 钉选 ${stats.pinnedCount || 0} · 近 ${stats.recentCount} 轮直采 ${stats.exactHits} / 改写 ${stats.editedHits}）`
+    ? `点击展开记忆与双轨设置（共 ${stats.total} 条 · 钉选 ${stats.pinnedCount || 0} · 近 ${stats.recentCount} 轮直采 ${stats.exactHits} / 改写 ${stats.editedHits}${suggestTip}）`
     : "点击展开本机私有记忆与双轨设置";
-  const sig = `${state.memoryDrawerOpen ? "1" : "0"}|${text}|${title}`;
+  const sig = `${state.memoryDrawerOpen ? "1" : "0"}|${distillSuggested ? "1" : "0"}|${text}|${title}`;
   if (sig === lastMemoryBadgeSig) return;
   lastMemoryBadgeSig = sig;
   elMemoryBadge.classList.toggle("open", state.memoryDrawerOpen);
+  elMemoryBadge.classList.toggle("suggested", distillSuggested);
   elMemoryBadge.textContent = text;
   elMemoryBadge.title = title;
+}
+
+function syncDistillSelectionControls() {
+  if (!elDistillPanel) return;
+  const totalRules = state.distillRules.length;
+  const selectedCount = state.distillRules.filter((r) =>
+    state.distillSelectedIds.has(r.id)
+  ).length;
+
+  if (elBtnApplyDistill) {
+    const disabled =
+      !state.connected ||
+      !state.hasServerToolsCap ||
+      state.distillInFlight ||
+      state.distillApplyInFlight ||
+      selectedCount === 0;
+    if (elBtnApplyDistill.disabled !== disabled) {
+      elBtnApplyDistill.disabled = disabled;
+    }
+    const nextLabel = state.distillApplyInFlight ? "追加中…" : "追加到画像";
+    if (elBtnApplyDistill.textContent !== nextLabel) {
+      elBtnApplyDistill.textContent = nextLabel;
+    }
+  }
+
+  if (elBtnDistillBack) {
+    const backDisabled = state.distillApplyInFlight;
+    if (elBtnDistillBack.disabled !== backDisabled) {
+      elBtnDistillBack.disabled = backDisabled;
+    }
+  }
+
+  if (elDistillBody) {
+    const boxes = elDistillBody.querySelectorAll(".distill-checkbox");
+    boxes.forEach((box) => {
+      const boxDisabled = state.distillApplyInFlight;
+      if (box.disabled !== boxDisabled) box.disabled = boxDisabled;
+    });
+  }
+
+  if (elDistillMeta) {
+    let nextMeta = "";
+    if (state.distillInFlight) {
+      nextMeta = "正在分析样本…";
+    } else if (totalRules > 0) {
+      const parts = [`已选 ${selectedCount}/${totalRules} 条`];
+      if (state.distillMetaText) parts.push(state.distillMetaText);
+      nextMeta = parts.join(" · ");
+    } else if (state.distillMetaText) {
+      nextMeta = state.distillMetaText;
+    }
+    if (elDistillMeta.textContent !== nextMeta) {
+      elDistillMeta.textContent = nextMeta;
+    }
+  }
+}
+
+function renderDistillPanel() {
+  if (!elDistillPanel || !elDistillBody) return;
+  const visible = Boolean(state.memoryDrawerOpen && state.distillViewOpen);
+  const nextSig = JSON.stringify({
+    visible,
+    inFlight: Boolean(state.distillInFlight),
+    error: state.distillError || "",
+    metaText: state.distillMetaText || "",
+    rules: visible
+      ? state.distillRules.map((r) => [r.id, r.title, r.rule, r.evidence])
+      : [],
+  });
+
+  if (nextSig === lastDistillSig) {
+    if (visible) syncDistillSelectionControls();
+    return;
+  }
+  lastDistillSig = nextSig;
+
+  if (elDistillPanel.hidden !== !visible) {
+    elDistillPanel.hidden = !visible;
+  }
+  if (!visible) return;
+
+  if (state.distillInFlight) {
+    const loading = document.createElement("div");
+    loading.className = "distill-status";
+    loading.textContent = "正在对比你的改写与亲写样本提炼习惯规则…";
+    elDistillBody.replaceChildren(loading);
+    syncDistillSelectionControls();
+    return;
+  }
+
+  if (state.distillError) {
+    const errDiv = document.createElement("div");
+    errDiv.className = "distill-status error";
+    errDiv.textContent = state.distillError;
+    elDistillBody.replaceChildren(errDiv);
+    syncDistillSelectionControls();
+    return;
+  }
+
+  if (state.distillRules.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "distill-status";
+    empty.textContent = "当前私有画像已覆盖你的近期习惯，暂无新增规则建议";
+    elDistillBody.replaceChildren(empty);
+    syncDistillSelectionControls();
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+  for (const item of state.distillRules) {
+    const row = document.createElement("label");
+    row.className = "distill-rule-item";
+
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.className = "distill-checkbox";
+    checkbox.dataset.ruleId = item.id;
+    checkbox.checked = state.distillSelectedIds.has(item.id);
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) {
+        state.distillSelectedIds.add(item.id);
+      } else {
+        state.distillSelectedIds.delete(item.id);
+      }
+      syncDistillSelectionControls();
+    });
+
+    const content = document.createElement("div");
+    content.className = "distill-rule-content";
+
+    if (item.title) {
+      const titleEl = document.createElement("div");
+      titleEl.className = "distill-title";
+      titleEl.textContent = item.title;
+      content.appendChild(titleEl);
+    }
+
+    const ruleEl = document.createElement("div");
+    ruleEl.className = "distill-rule";
+    ruleEl.textContent = item.rule;
+    content.appendChild(ruleEl);
+
+    if (item.evidence) {
+      const evEl = document.createElement("div");
+      evEl.className = "distill-evidence";
+      evEl.textContent = item.evidence;
+      content.appendChild(evEl);
+    }
+
+    row.append(checkbox, content);
+    fragment.appendChild(row);
+  }
+
+  elDistillBody.replaceChildren(fragment);
+  syncDistillSelectionControls();
+}
+
+function closeDistillView() {
+  latestDistillSeq += 1;
+  state.distillInFlight = false;
+  state.distillViewOpen = false;
+}
+
+async function triggerDistillPersona() {
+  if (!state.connected || !state.hasServerToolsCap) return;
+  if (state.distillInFlight || state.distillApplyInFlight) return;
+
+  const { total, canDistill } = getMemoryDistillStatus();
+  if (!canDistill) {
+    showToast(`累计满 8 条记忆即可提炼习惯（当前 ${total} 条）`);
+    return;
+  }
+
+  const reqSeq = ++latestDistillSeq;
+  state.memoryDrawerOpen = true;
+  state.distillViewOpen = true;
+  state.distillInFlight = true;
+  state.distillError = "";
+  state.distillRules = [];
+  state.distillSelectedIds = new Set();
+  state.distillSampleCount = 0;
+  state.distillMetaText = "";
+  renderMemoryBadge();
+  renderMemoryDrawer();
+  renderDistillPanel();
+
+  try {
+    const res = await app.callServerTool({
+      name: "app_distill_persona",
+      arguments: {
+        model: state.selectedModel,
+        thinkingLevel: state.thinkingLevel,
+      },
+    });
+    if (reqSeq !== latestDistillSeq) return;
+
+    if (res?.isError) {
+      state.distillError =
+        res?.structuredContent?.error ||
+        res?.content?.[0]?.text ||
+        "习惯提炼失败，请稍后重试";
+      return;
+    }
+
+    const sc = res?.structuredContent || {};
+    if (sc.memoryStats && typeof sc.memoryStats === "object") {
+      state.memoryStats = sc.memoryStats;
+      renderMemoryBadge();
+      renderMemoryDrawer();
+    }
+    const rawRules = Array.isArray(sc.rules) ? sc.rules : [];
+    const normalized = rawRules
+      .map((r, idx) => ({
+        id: String(r?.id || `rule_${idx + 1}`),
+        title: String(r?.title || "").trim(),
+        rule: String(r?.rule || "").trim(),
+        evidence: String(r?.evidence || "").trim(),
+      }))
+      .filter((r) => r.rule.length > 0);
+
+    state.distillRules = normalized;
+    state.distillSelectedIds = new Set(normalized.map((r) => r.id));
+    state.distillSampleCount = Number(sc.sampleCount || 0);
+    const modelLabel = sc.modelLabel || sc.model || "";
+    const sec =
+      typeof sc.durationMs === "number" && sc.durationMs > 0
+        ? `${(sc.durationMs / 1000).toFixed(1)}s`
+        : "";
+    state.distillMetaText = [
+      state.distillSampleCount > 0 ? `${state.distillSampleCount} 条样本` : "",
+      modelLabel,
+      sec,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  } catch (err) {
+    if (reqSeq === latestDistillSeq) {
+      state.distillError = `提炼请求异常：${err?.message || String(err)}`;
+    }
+  } finally {
+    if (reqSeq === latestDistillSeq) {
+      state.distillInFlight = false;
+      renderMemoryDrawer();
+      renderDistillPanel();
+    }
+  }
+}
+
+async function applySelectedDistillRules() {
+  if (!state.connected || !state.hasServerToolsCap) return;
+  if (state.distillInFlight || state.distillApplyInFlight) return;
+  const selectedRules = state.distillRules
+    .filter((r) => state.distillSelectedIds.has(r.id))
+    .map((r) => r.rule);
+  if (selectedRules.length === 0) return;
+
+  state.distillApplyInFlight = true;
+  renderMemoryDrawer();
+  syncDistillSelectionControls();
+
+  try {
+    const res = await app.callServerTool({
+      name: "app_apply_persona_rules",
+      arguments: { rules: selectedRules },
+    });
+
+    if (res?.isError) {
+      showToast(
+        res?.structuredContent?.error ||
+          res?.content?.[0]?.text ||
+          "追加规则失败",
+        3000
+      );
+      return;
+    }
+
+    const sc = res?.structuredContent || {};
+    if (sc.memoryStats && typeof sc.memoryStats === "object") {
+      state.memoryStats = sc.memoryStats;
+    }
+    const addedCount = Number(sc.addedCount ?? selectedRules.length);
+    const skippedCount = Number(sc.skippedCount ?? 0);
+
+    state.distillViewOpen = false;
+    state.distillRules = [];
+    state.distillSelectedIds = new Set();
+    state.distillError = "";
+
+    if (addedCount > 0) {
+      const skipNote = skippedCount > 0 ? `（去重跳过 ${skippedCount} 条）` : "";
+      showToast(`已追加 ${addedCount} 条规则到 persona_prompt.md${skipNote}`, 3000);
+    } else {
+      showToast("选中规则已存在于 persona_prompt.md，未重复追加", 2800);
+    }
+
+    renderMemoryBadge();
+    renderMemoryDrawer();
+    renderDistillPanel();
+    if (state.memoryDrawerOpen) {
+      void manageMemory("list");
+    }
+  } catch (err) {
+    showToast(`追加规则异常：${err?.message || String(err)}`, 3000);
+  } finally {
+    state.distillApplyInFlight = false;
+    renderMemoryBadge();
+    renderMemoryDrawer();
+    renderDistillPanel();
+  }
 }
 
 function renderMemoryDrawer() {
   if (!elMemoryDrawer) return;
   const open = Boolean(state.memoryDrawerOpen);
   const dualTrack = Boolean(state.dualTrack);
+  const distillViewOpen = Boolean(open && state.distillViewOpen);
   const s = state.memoryStats;
+  const { total, canDistill, distillSuggested, newSinceDistill } =
+    getMemoryDistillStatus();
+  const distillDisabled =
+    !state.connected ||
+    !state.hasServerToolsCap ||
+    !canDistill ||
+    state.distillInFlight ||
+    state.distillApplyInFlight;
+  const distillBtnLabel = state.distillInFlight ? "提炼中…" : "✨ 提炼习惯";
+  const distillTitle = !canDistill
+    ? `累计满 8 条记忆即可提炼习惯（当前 ${total} 条）`
+    : distillSuggested
+      ? `距上次提炼已新增 ${newSinceDistill} 条记忆，建议提炼习惯规则`
+      : "对比本地记忆与当前画像，提炼 2~4 条具体习惯规则";
   const summaryText = s
     ? `共 ${s.total} 条 · 钉选 ${s.pinnedCount || 0}`
     : "本地记忆";
   const entries = Array.isArray(state.memoryEntries) ? state.memoryEntries : [];
-  const entriesSig = open
-    ? JSON.stringify(
-        entries.map((item) => [
-          item.id,
-          Boolean(item.pinned),
-          item.outcome || "",
-          item.aiHook || "",
-          item.userReply || "",
-        ])
-      )
-    : "";
+  const entriesSig =
+    open && !distillViewOpen
+      ? JSON.stringify(
+          entries.map((item) => [
+            item.id,
+            Boolean(item.pinned),
+            item.outcome || "",
+            item.aiHook || "",
+            item.userReply || "",
+          ])
+        )
+      : "";
   const nextSig = JSON.stringify({
     open,
     dualTrack,
+    distillViewOpen,
+    distillDisabled,
+    distillSuggested,
+    distillBtnLabel,
+    distillTitle,
     summaryText: open ? summaryText : "",
     entriesSig,
   });
@@ -634,13 +1243,35 @@ function renderMemoryDrawer() {
   lastMemoryDrawerSig = nextSig;
 
   elMemoryDrawer.classList.toggle("open", open);
+  elMemoryDrawer.classList.toggle("distill-mode", distillViewOpen);
   if (elChkDualTrack && elChkDualTrack.checked !== dualTrack) {
     elChkDualTrack.checked = dualTrack;
   }
-  if (!open) return;
+  if (elBtnDistill) {
+    elBtnDistill.disabled = distillDisabled;
+    elBtnDistill.classList.toggle("suggested", distillSuggested);
+    elBtnDistill.classList.toggle("active", distillViewOpen);
+    elBtnDistill.textContent = distillBtnLabel;
+    elBtnDistill.title = distillTitle;
+  }
+  if (elMemoryList) {
+    elMemoryList.hidden = distillViewOpen;
+  }
+  if (elDistillPanel) {
+    elDistillPanel.hidden = !distillViewOpen;
+  }
+  if (!open) {
+    renderDistillPanel();
+    return;
+  }
 
   if (elMemorySummaryText && elMemorySummaryText.textContent !== summaryText) {
     elMemorySummaryText.textContent = summaryText;
+  }
+
+  if (distillViewOpen) {
+    renderDistillPanel();
+    return;
   }
 
   if (!elMemoryList || entriesSig === lastMemoryListSig) return;
@@ -876,6 +1507,7 @@ function renderStatus() {
       ? `git:${m.gitState.branch}(${m.gitState.dirtyCount || 0}改)`
       : "";
     const parts = [
+      m.circuitBypassed ? `原模型冷却中 → 已切至 ${m.modelLabel || m.model}` : "",
       m.model || m.modelLabel,
       m.apiUsed || "",
       m.effectiveThinkingLevel ? `thinking:${m.effectiveThinkingLevel}` : "",
@@ -1203,6 +1835,8 @@ async function saveKeypadEditor() {
 function selectCandidate(index, focusInput = true) {
   if (!state.candidates.length) return;
   if (focusInput) markUserInteracted();
+  cancelInFlightSteer();
+  state.steerHistory = [];
   const count = state.candidates.length;
   const normalized = ((index % count) + count) % count;
   state.activeCandidateIndex = normalized;
@@ -1259,6 +1893,8 @@ function fillQuickPhraseToInput(phrase) {
   const text = String(phrase?.text || "").trim();
   const label = String(phrase?.label || text).trim();
   if (!text) return;
+  cancelInFlightSteer();
+  state.steerHistory = [];
   elInput.value = text;
   state.activeCandidateIndex = -1;
   state.pickedCandidateIndex = -1;
@@ -1275,6 +1911,7 @@ function appendQuickPhraseToInput(phrase) {
   const text = String(phrase?.text || "").trim();
   const label = String(phrase?.label || text).trim();
   if (!text) return;
+  cancelInFlightSteer();
   const current = elInput.value.trimEnd();
   if (!current) {
     elInput.value = text;
@@ -1337,7 +1974,7 @@ function reportSendFeedback(sentText, explicitOutcome = "") {
 }
 
 const app = new App(
-  { name: "NextPromptPredictor", version: "0.6.1" },
+  { name: "NextPromptPredictor", version: "0.7.0" },
   {},
   { autoResize: false }
 );
@@ -1391,7 +2028,11 @@ function applyPredictionPayload(sc, { forceRefresh = false, cleanDraft = "", sil
   state.lastDomains = Array.isArray(sc.domains) ? sc.domains : [];
   state.lastTrack = sc.track || "default";
   const usedLabel = sc.modelLabel || sc.model || "备用模型";
-  state.fallbackNotice = sc.fallbackUsed ? `已切至 ${usedLabel}` : "";
+  state.fallbackNotice = sc.circuitBypassed
+    ? `原模型冷却中 → 已切至 ${usedLabel}`
+    : sc.fallbackUsed
+      ? `已切至 ${usedLabel}`
+      : "";
   state.lastPredictMeta = {
     model: sc.model || "",
     modelLabel: usedLabel,
@@ -1404,7 +2045,21 @@ function applyPredictionPayload(sc, { forceRefresh = false, cleanDraft = "", sil
     memoryUsedCount: Number(sc.memoryUsedCount || 0),
     durationMs: typeof sc.durationMs === "number" ? sc.durationMs : null,
     fromCache: Boolean(sc.fromCache),
+    circuitBypassed: Boolean(sc.circuitBypassed),
   };
+  if (!sc.isDraftExpand && "radar" in sc) {
+    if (sc.radar && typeof sc.radar === "object") {
+      state.predictionRadar = sc.radar;
+      state.predictionRadarStep =
+        typeof sc.basedOnStepIndex === "number"
+          ? sc.basedOnStepIndex
+          : state.latestReadyPlannerStepIndex;
+    } else if (sc.radar === null) {
+      state.predictionRadar = null;
+      state.predictionRadarStep = null;
+    }
+    renderRadar();
+  }
   state.errorText = "";
 
   if (hadEmptyInput || wasMatchingOldCandidate || (forceRefresh && !cleanDraft)) {
@@ -1416,7 +2071,9 @@ function applyPredictionPayload(sc, { forceRefresh = false, cleanDraft = "", sil
     renderCandidates();
   }
 
-  if (sc.fallbackUsed) {
+  if (sc.circuitBypassed) {
+    showToast(`原模型冷却中 → 已切至 ${usedLabel}`, 3200);
+  } else if (sc.fallbackUsed) {
     showToast(`所选模型繁忙或受限，已自动切至 ${usedLabel}`, 3400);
   } else if (cleanDraft) {
     showToast(
@@ -1440,6 +2097,9 @@ async function triggerPrediction({
   const cleanDraft = String(draftHint || "").trim();
   if (!state.connected || !state.hasServerToolsCap) return;
   if (!cleanConvId && !cleanDraft) return;
+  if (cleanDraft) {
+    cancelInFlightSteer();
+  }
 
   // 自动轮询重复命中同一 readyKey 时去重；用户切模型/切会话/手动刷新则递增序号抢占，绝不吞操作
   if (
@@ -1759,17 +2419,43 @@ function applyServerState(sc, isInit = false) {
   state.personaPath = sc.personaPath || state.personaPath;
   state.personaFileUri = sc.personaFileUri || state.personaFileUri;
 
+  const readyStepAdvanced =
+    prevReadyStepIndex !== null &&
+    state.latestReadyPlannerStepIndex !== null &&
+    state.latestReadyPlannerStepIndex !== prevReadyStepIndex;
+  const readyStepCleared =
+    prevReadyStepIndex !== null && state.latestReadyPlannerStepIndex === null;
+
   if (convChanged) {
+    state.localRadar =
+      nextActiveId && nextActiveId === sc.activeConversationId && "radar" in sc
+        ? sc.radar || null
+        : null;
     restoreSessionCache(state.activeConversationId);
   } else {
+    if (nextActiveId && nextActiveId === sc.activeConversationId) {
+      if ("radar" in sc) {
+        state.localRadar = sc.radar || null;
+      }
+    } else if (!nextActiveId) {
+      state.localRadar = null;
+    }
+
+    if (
+      state.turnStatus === "running" ||
+      readyStepAdvanced ||
+      readyStepCleared
+    ) {
+      state.predictionRadar = null;
+      state.predictionRadarStep = null;
+    }
+
     const hasActivePredictionOrBanner =
       state.deepInFlight ||
       state.predictInFlight ||
       Boolean(state.pendingDeepResult);
     const enteredRunning =
       state.turnStatus === "running" && prevTurnStatus !== "running";
-    const readyStepCleared =
-      prevReadyStepIndex !== null && state.latestReadyPlannerStepIndex === null;
     const staleTurnPredictionWhileRunning =
       (state.turnStatus === "running" ||
         state.latestReadyPlannerStepIndex === null) &&
@@ -1790,6 +2476,7 @@ function applyServerState(sc, isInit = false) {
   renderLengthSelect();
   renderMemoryBadge();
   renderMemoryDrawer();
+  renderRadar();
   renderKeypad();
   renderStatus();
   renderCandidates();
@@ -1856,6 +2543,7 @@ async function sendCurrentInput() {
   }
 
   state.sendInFlight = true;
+  cancelInFlightSteer();
   updateComposerControls();
   try {
     const res = await app.sendMessage({
@@ -1867,6 +2555,7 @@ async function sendCurrentInput() {
     } else {
       reportSendFeedback(text);
       cancelInFlightPrediction();
+      state.steerHistory = [];
       elInput.value = "";
       state.activeCandidateIndex = -1;
       state.pickedCandidateIndex = -1;
@@ -1896,6 +2585,7 @@ async function sendCandidateDirectly(index) {
   }
 
   state.sendInFlight = true;
+  cancelInFlightSteer();
   updateComposerControls();
   try {
     const res = await app.sendMessage({
@@ -1907,6 +2597,7 @@ async function sendCandidateDirectly(index) {
     } else {
       reportSendFeedback(text, "exact_hit");
       cancelInFlightPrediction();
+      state.steerHistory = [];
       elInput.value = "";
       state.activeCandidateIndex = -1;
       state.pickedCandidateIndex = -1;
@@ -1927,10 +2618,12 @@ async function sendQuickPhrase(phrase) {
   const text = String(phrase?.text || "").trim();
   const label = String(phrase?.label || text).trim();
   if (!text || state.sendInFlight) return;
+  cancelInFlightSteer();
 
   const guard = computeSendGuard();
   if (!guard.canDirectSend) {
     // 防串台安全回退：绝不误发到另一对话，而是填入输入框并复制
+    state.steerHistory = [];
     elInput.value = text;
     state.activeCandidateIndex = -1;
     renderCandidates();
@@ -2019,6 +2712,7 @@ elModelSelect.addEventListener("change", async () => {
   if (!nextModel || nextModel === state.selectedModel) return;
   const changeSeq = ++latestSelectorChangeSeq;
   state.selectedModel = nextModel;
+  state.fallbackNotice = "";
   cancelInFlightPrediction();
   state.lastPredictedReadyKey = buildCurrentReadyKey();
   renderModelSelect();
@@ -2137,6 +2831,32 @@ const passthroughSchema = {
   },
 };
 
+async function openAuxFileUri(fileUri, label, fallbackCopyText = "") {
+  if (!fileUri) {
+    showToast("尚未获取到文件路径");
+    return;
+  }
+  try {
+    const res = await app.request(
+      {
+        method: "com.google.antigravity/toggle-aux-pane",
+        params: {
+          tabType: "fileView",
+          uri: fileUri,
+        },
+      },
+      passthroughSchema
+    );
+    if (res?.isError) {
+      throw new Error("toggle_aux_pane_error");
+    }
+    showToast(`已在侧边栏打开 ${label || "文件"}`);
+  } catch {
+    const toCopy = fallbackCopyText || fileUri || label;
+    await copyText(toCopy, "已复制文件路径到剪贴板");
+  }
+}
+
 elBtnPersona.addEventListener("click", async () => {
   if (!state.personaFileUri) {
     showToast("尚未获取到画像文件路径");
@@ -2173,7 +2893,11 @@ elCandidates.addEventListener("pointerenter", () => {
 
 if (elMemoryBadge) {
   elMemoryBadge.addEventListener("click", () => {
-    state.memoryDrawerOpen = !state.memoryDrawerOpen;
+    const nextOpen = !state.memoryDrawerOpen;
+    state.memoryDrawerOpen = nextOpen;
+    if (!nextOpen) {
+      closeDistillView();
+    }
     renderMemoryBadge();
     renderMemoryDrawer();
     if (state.memoryDrawerOpen) {
@@ -2185,8 +2909,45 @@ if (elMemoryBadge) {
 if (elBtnCloseMemory) {
   elBtnCloseMemory.addEventListener("click", () => {
     state.memoryDrawerOpen = false;
+    closeDistillView();
     renderMemoryBadge();
     renderMemoryDrawer();
+  });
+}
+
+if (elBtnDistill) {
+  elBtnDistill.addEventListener("click", () => {
+    void triggerDistillPersona();
+  });
+}
+
+if (elBtnDistillBack) {
+  elBtnDistillBack.addEventListener("click", () => {
+    if (state.distillApplyInFlight) return;
+    closeDistillView();
+    renderMemoryDrawer();
+    renderDistillPanel();
+  });
+}
+
+if (elBtnApplyDistill) {
+  elBtnApplyDistill.addEventListener("click", () => {
+    void applySelectedDistillRules();
+  });
+}
+
+for (const btn of elSteerActionBtns) {
+  btn.addEventListener("click", () => {
+    const action = btn.dataset.action || "";
+    if (action) {
+      void triggerSteer(action);
+    }
+  });
+}
+
+if (elBtnSteerUndo) {
+  elBtnSteerUndo.addEventListener("click", () => {
+    undoSteer();
   });
 }
 
@@ -2221,10 +2982,13 @@ if (elBtnApplyDeep) {
     state.interactionLocked = false;
     renderUpgradeBanner();
     applyPredictionPayload(pending, { forceRefresh: false, cleanDraft: "" });
+    renderRadar();
     renderStatus();
     renderCandidates();
     updateComposerControls();
-    showToast(`已切换为 ${pending.modelLabel || pending.model || "深度"}版`);
+    if (!pending.circuitBypassed && !pending.fallbackUsed) {
+      showToast(`已切换为 ${pending.modelLabel || pending.model || "深度"}版`);
+    }
   });
 }
 
@@ -2241,8 +3005,10 @@ elInput.addEventListener("focus", () => {
 
 elInput.addEventListener("input", () => {
   markUserInteracted();
+  cancelInFlightSteer();
   if (!elInput.value.trim()) {
     state.pickedCandidateIndex = -1;
+    state.steerHistory = [];
   }
   saveCurrentSessionCache();
   updateComposerControls();
@@ -2280,11 +3046,20 @@ function parseCandidateShortcutIndex(e) {
 document.addEventListener("keydown", (e) => {
   if (state.keypadEditorOpen) return;
 
+  if (state.distillViewOpen && e.key === "Escape") {
+    e.preventDefault();
+    closeDistillView();
+    renderMemoryDrawer();
+    renderDistillPanel();
+    return;
+  }
+
   if (
     e.key === "Tab" &&
     !e.ctrlKey &&
     !e.altKey &&
-    !e.metaKey
+    !e.metaKey &&
+    !state.distillViewOpen
   ) {
     if (state.candidates.length > 0) {
       e.preventDefault();
@@ -2340,6 +3115,8 @@ async function bootstrap() {
     renderThinkingSelect();
     renderLengthSelect();
     renderMemoryBadge();
+    renderRadar();
+    renderSteerBar();
     renderKeypad();
 
     await app.connect();

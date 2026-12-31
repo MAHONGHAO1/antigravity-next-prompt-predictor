@@ -21,8 +21,11 @@ export const DEFAULT_PLUGIN_DATA_PERSONA_PATH = path.join(
   "persona_prompt.md"
 );
 
+export const DISTILL_SECTION_HEADER = "## 自动提炼习惯规则（本地记忆蒸馏）";
+
 const personaCheckedCache = new Map();
 const MAX_PERSONA_CACHE_ENTRIES = 16;
+let atomicPersonaTmpSeq = 0;
 
 function setPersonaCheckedCache(resolvedPath, entry) {
   if (personaCheckedCache.has(resolvedPath)) {
@@ -264,4 +267,244 @@ export function ensurePersonaFile(
     }
   }
   return fs.existsSync(fallback) ? fallback : targetPath;
+}
+
+function scrubInlinePersonaSecrets(input) {
+  let out = String(input ?? "");
+  out = out.replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED_KEY]");
+  out = out.replace(/AQ\.[0-9A-Za-z_.-]{16,}/g, "[REDACTED_KEY]");
+  out = out.replace(/([?&]key=)[^&\s"']+/gi, "$1[REDACTED]");
+  out = out.replace(/(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, "$1[REDACTED]@");
+  out = out.replace(
+    /(proxy-authorization|authorization|x-goog-api-key|x-antigravity-csrf-token|x-codeium-csrf-token)\s*[:=]\s*(?:Basic\s+|Bearer\s+)?[^\s,"']+/gi,
+    "$1: [REDACTED]"
+  );
+  return out;
+}
+
+function cleanSinglePersonaRule(rawRule) {
+  const rawText =
+    typeof rawRule === "string"
+      ? rawRule
+      : typeof rawRule?.rule === "string"
+        ? rawRule.rule
+        : "";
+  let clean = scrubInlinePersonaSecrets(rawText)
+    .replace(/\r?\n+/g, " ")
+    .replace(/\*\*/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^\s*(?:[-*•]+|\d+[.、)）])\s*/, "")
+    .replace(/^["'“”「」]+|["'“”「」]+$/g, "")
+    .trim();
+  if (clean.length < 4) return "";
+  if (clean.length > 120) {
+    clean = clean.slice(0, 120).trimEnd();
+  }
+  return clean;
+}
+
+function normalizeLineForPersonaCompare(line) {
+  return String(line ?? "")
+    .replace(/^\s*(?:#{1,6}\s*|[-*•]+\s*|\d+[.、)）]\s*)/, "")
+    .replace(/\*\*/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractPersonaBigrams(text) {
+  const normalized = String(text ?? "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+  const grams = new Set();
+  if (!normalized) return grams;
+  for (const token of normalized.split(/\s+/)) {
+    if (token.length >= 2 && /^[a-z0-9]+$/.test(token)) {
+      grams.add(token);
+    }
+    const chars = [...token];
+    for (let i = 0; i < chars.length - 1; i++) {
+      grams.add(chars[i] + chars[i + 1]);
+    }
+  }
+  return grams;
+}
+
+function computePersonaBigramJaccard(a, b) {
+  const cleanA = String(a ?? "").trim().toLowerCase();
+  const cleanB = String(b ?? "").trim().toLowerCase();
+  if (!cleanA || !cleanB) return 0;
+  if (cleanA === cleanB) return 1;
+  const setA = extractPersonaBigrams(cleanA);
+  const setB = extractPersonaBigrams(cleanB);
+  if (setA.size === 0 || setB.size === 0) return 0;
+  let overlap = 0;
+  for (const item of setA) {
+    if (setB.has(item)) overlap += 1;
+  }
+  return overlap / (setA.size + setB.size - overlap);
+}
+
+function isDuplicateOfPersonaLines(candidateText, normalizedLines, threshold = 0.72) {
+  const normCandidate = normalizeLineForPersonaCompare(candidateText);
+  if (!normCandidate) return true;
+  const lowerCandidate = normCandidate.toLowerCase();
+  for (const line of normalizedLines) {
+    if (!line) continue;
+    if (line.toLowerCase() === lowerCandidate) return true;
+    if (computePersonaBigramJaccard(normCandidate, line) >= threshold) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 过滤掉与既有 persona 文本（或同批次内部）重复的新蒸馏规则（2-gram Jaccard >= threshold）
+ */
+export function filterNovelPersonaRules(
+  personaText = "",
+  candidateRules = [],
+  threshold = 0.72
+) {
+  const existingLines = String(personaText ?? "")
+    .split(/\r?\n/)
+    .map(normalizeLineForPersonaCompare)
+    .filter((l) => l.length >= 4);
+
+  const accepted = [];
+  const comparisonPool = [...existingLines];
+
+  for (const item of Array.isArray(candidateRules) ? candidateRules : []) {
+    const cleanedRule = cleanSinglePersonaRule(item);
+    if (!cleanedRule) continue;
+    if (isDuplicateOfPersonaLines(cleanedRule, comparisonPool, threshold)) {
+      continue;
+    }
+    comparisonPool.push(cleanedRule);
+    if (typeof item === "string") {
+      accepted.push(cleanedRule);
+    } else if (item && typeof item === "object") {
+      accepted.push({ ...item, rule: cleanedRule });
+    }
+  }
+  return accepted;
+}
+
+/**
+ * 将用户勾选的习惯规则安全、去重、原子追加至 persona_prompt.md 末尾专属小节（绝不覆盖或篡改既有私有内容）
+ */
+export function appendPersonaRules(
+  personaPath,
+  rules = [],
+  defaultPersonaPath = DEFAULT_TEMPLATE_PERSONA_PATH
+) {
+  const effectivePath = ensurePersonaFile(personaPath, defaultPersonaPath);
+  const resolvedTarget = path.resolve(effectivePath);
+
+  let originalContent = "";
+  if (fs.existsSync(resolvedTarget)) {
+    originalContent = fs.readFileSync(resolvedTarget, "utf8");
+  }
+
+  const comparisonPool = originalContent
+    .split(/\r?\n/)
+    .map(normalizeLineForPersonaCompare)
+    .filter((l) => l.length >= 4);
+
+  const addedRules = [];
+  let skippedCount = 0;
+
+  for (const rawRule of Array.isArray(rules) ? rules : []) {
+    const clean = cleanSinglePersonaRule(rawRule);
+    if (!clean) {
+      skippedCount += 1;
+      continue;
+    }
+    if (isDuplicateOfPersonaLines(clean, comparisonPool, 0.72)) {
+      skippedCount += 1;
+      continue;
+    }
+    comparisonPool.push(clean);
+    addedRules.push(clean);
+  }
+
+  if (addedRules.length === 0) {
+    return {
+      addedCount: 0,
+      skippedCount,
+      addedRules: [],
+      personaPath: resolvedTarget,
+    };
+  }
+
+  const eol = originalContent.includes("\r\n") ? "\r\n" : "\n";
+  const newBulletLines = addedRules.map((r) => `- ${r}`);
+  const lines = originalContent.split(/\r?\n/);
+  const headerIdx = lines.findIndex(
+    (line) => line.trim() === DISTILL_SECTION_HEADER
+  );
+
+  let nextContent;
+  if (headerIdx >= 0) {
+    let sectionEnd = lines.length;
+    for (let i = headerIdx + 1; i < lines.length; i++) {
+      if (/^#{1,6}\s/.test(lines[i])) {
+        sectionEnd = i;
+        break;
+      }
+    }
+    let lastContentIdx = headerIdx;
+    for (let i = sectionEnd - 1; i > headerIdx; i--) {
+      if (lines[i].trim().length > 0) {
+        lastContentIdx = i;
+        break;
+      }
+    }
+    const insertLines =
+      lastContentIdx === headerIdx ? ["", ...newBulletLines] : newBulletLines;
+    const updatedLines = [
+      ...lines.slice(0, lastContentIdx + 1),
+      ...insertLines,
+      ...lines.slice(lastContentIdx + 1),
+    ];
+    nextContent = updatedLines.join(eol);
+    if (!nextContent.endsWith(eol)) {
+      nextContent += eol;
+    }
+  } else {
+    const trimmedEnd = originalContent.replace(/\s+$/, "");
+    const bulletBlock = newBulletLines.join(eol);
+    nextContent = trimmedEnd
+      ? `${trimmedEnd}${eol}${eol}${DISTILL_SECTION_HEADER}${eol}${eol}${bulletBlock}${eol}`
+      : `${DISTILL_SECTION_HEADER}${eol}${eol}${bulletBlock}${eol}`;
+  }
+
+  const dir = path.dirname(resolvedTarget);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.persona_prompt.${process.pid}.${Date.now()}.${++atomicPersonaTmpSeq}.tmp`
+  );
+  try {
+    fs.writeFileSync(tmpPath, nextContent, "utf8");
+    fs.renameSync(tmpPath, resolvedTarget);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // 忽略临时文件清理失败
+    }
+    throw err;
+  } finally {
+    personaCheckedCache.delete(resolvedTarget);
+  }
+
+  return {
+    addedCount: addedRules.length,
+    skippedCount,
+    addedRules,
+    personaPath: resolvedTarget,
+  };
 }

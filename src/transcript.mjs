@@ -7,10 +7,14 @@ export const MAX_CHARS_PER_MESSAGE = 1200;
 
 const INITIAL_TAIL_BYTES = 256 * 1024;
 const EXPANDED_TAIL_BYTES = 1024 * 1024;
+const RADAR_TAIL_BYTES = 128 * 1024;
 const SUMMARY_CACHE_MAX = 128;
+const RADAR_INPUTS_CACHE_MAX = 16;
 
 // 基于 path + mtimeMs + size 的只读摘要缓存，避免每次轮询对未变更会话重复 open/read
 const transcriptSummaryCache = new Map();
+// 基于 path + mtimeMs + size + ctimeMs + ino 的轻量雷达输入缓存（上限 16）
+const radarInputsCache = new Map();
 
 /**
  * 清洗用户消息：仅提取 <USER_REQUEST> 内部正文，剥离时间戳、模型切换、系统注入与临时元数据
@@ -521,11 +525,16 @@ function sanitizeSafeRelativePath(rawPath) {
   return tail.join("/");
 }
 
+const EDIT_TOOL_RE = /edit|write|replace|patch|multi_edit/i;
+const EXEC_TOOL_RE = /run_command|shell|terminal|exec|powershell/i;
+const VERIFY_COMMAND_RE =
+  /(?:^|[;&|({\r\n])\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:npx(?:\.cmd|\.exe)?\s+|&\s+)?)?(?:(?:npm|pnpm|yarn)(?:\.cmd|\.exe)?\s+(?:run\s+)?(?:test|build|lint|check|typecheck)\b|node(?:\.exe)?\s+--(?:test|check)\b|python(?:3)?(?:\.exe)?\s+-m\s+(?:pytest|unittest|mypy)\b|dotnet(?:\.exe)?\s+test\b|cargo(?:\.exe)?\s+(?:test|check|build)\b|go(?:\.exe)?\s+test\b|(?:pytest|vitest|jest|mocha|tsc|eslint|ruff|mypy|ctest)(?:\.cmd|\.exe)?(?:\s|$))/i;
+
 function classifyToolKind(toolName) {
   const n = String(toolName || "").toLowerCase();
   if (!n) return "";
-  if (/edit|write|replace|patch|multi_edit/.test(n)) return "修改文件";
-  if (/run_command|shell|terminal|exec|powershell/.test(n)) return "执行命令";
+  if (EDIT_TOOL_RE.test(n)) return "修改文件";
+  if (EXEC_TOOL_RE.test(n)) return "执行命令";
   if (/read_file|grep|find|search_code|list_dir/.test(n)) return "只读查证";
   if (/browser|click|navigate|screenshot/.test(n)) return "浏览器操作";
   if (/search_web|search_docs|get_doc/.test(n)) return "查文档/网页";
@@ -533,36 +542,85 @@ function classifyToolKind(toolName) {
   return "";
 }
 
+function attachNonEnumerableSignalPaths(
+  result,
+  rawPathsForGitOnly,
+  editedRawPathsForUiOnly
+) {
+  Object.defineProperty(result, "_rawPathsForGitOnly", {
+    value: rawPathsForGitOnly,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(result, "_editedRawPathsForUiOnly", {
+    value: editedRawPathsForUiOnly,
+    enumerable: false,
+    configurable: true,
+  });
+  return result;
+}
+
+function cloneExecutionSignals(signals) {
+  if (!signals || typeof signals !== "object") return null;
+  const cloned = {
+    touchedFiles: Array.isArray(signals.touchedFiles)
+      ? [...signals.touchedFiles]
+      : [],
+    editedFiles: Array.isArray(signals.editedFiles)
+      ? [...signals.editedFiles]
+      : [],
+    toolKinds: Array.isArray(signals.toolKinds) ? [...signals.toolKinds] : [],
+    hadToolError: Boolean(signals.hadToolError),
+    hasPendingSteps: Boolean(signals.hasPendingSteps),
+    ranVerifyCommand: Boolean(signals.ranVerifyCommand),
+  };
+  const rawGitPaths = Array.isArray(signals._rawPathsForGitOnly)
+    ? [...signals._rawPathsForGitOnly]
+    : [];
+  const rawUiPaths = Array.isArray(signals._editedRawPathsForUiOnly)
+    ? [...signals._editedRawPathsForUiOnly]
+    : [];
+  return attachNonEnumerableSignalPaths(cloned, rawGitPaths, rawUiPaths);
+}
+
 /**
  * 零隐私泄露的轻量执行态提取：
  * 仅从最后一轮（最近一次 USER_EXPLICIT 之后）的工具步骤中提取：
- * 1) 触达的脱敏相对文件名（<=6 个，不含盘符/用户名/文件内容）
+ * 1) 触达的脱敏相对文件名（touchedFiles <=6）与实际修改的相对文件名（editedFiles <=6，不含盘符/用户名/文件内容）
  * 2) 抽象工具类别（<=4 个）
- * 3) 是否存在未完成 checklist 或工具执行失败标记（绝不携带命令行原文或终端日志）
+ * 3) 是否运行过测试/构建/检查命令（ranVerifyCommand 仅布尔值，绝不保存或透出命令行原文）
+ * 4) 是否存在未完成 checklist 或工具执行失败标记
+ * 5) 非枚举 _rawPathsForGitOnly（本机只读 Git 用）与 _editedRawPathsForUiOnly（<=3 个最新非敏感绝对路径，仅供本机 UI 侧栏预览）
  */
 export function extractLatestTurnExecutionSignals(steps) {
   const touchedFiles = [];
   const seenFiles = new Set();
+  const editedFiles = [];
+  const seenEditedFiles = new Set();
   const rawPathsForGitOnly = [];
   const allRawPaths = [];
+  const allEditedRawPaths = [];
+  const editedRawPathsForUiOnly = [];
   const toolKinds = [];
   const seenKinds = new Set();
   let hadToolError = false;
   let hasPendingSteps = false;
+  let ranVerifyCommand = false;
 
   const makeSignalsResult = () => {
     const result = {
       touchedFiles,
+      editedFiles,
       toolKinds,
       hadToolError,
       hasPendingSteps,
+      ranVerifyCommand,
     };
-    Object.defineProperty(result, "_rawPathsForGitOnly", {
-      value: rawPathsForGitOnly,
-      enumerable: false,
-      configurable: true,
-    });
-    return result;
+    return attachNonEnumerableSignalPaths(
+      result,
+      rawPathsForGitOnly,
+      editedRawPathsForUiOnly
+    );
   };
 
   if (!Array.isArray(steps) || steps.length === 0) {
@@ -586,6 +644,13 @@ export function extractLatestTurnExecutionSignals(steps) {
     "absolutepath",
     "scriptpath",
   ]);
+  const COMMAND_KEYS = new Set([
+    "commandline",
+    "command_line",
+    "command",
+    "cmd",
+    "script",
+  ]);
 
   for (const step of slice) {
     if (!step || typeof step !== "object") continue;
@@ -595,6 +660,8 @@ export function extractLatestTurnExecutionSignals(steps) {
     const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
     for (const tc of calls) {
       const name = String(tc?.name || "");
+      const isEditTool = EDIT_TOOL_RE.test(name);
+      const isExecTool = EXEC_TOOL_RE.test(name);
       const kind = classifyToolKind(name);
       if (kind && !seenKinds.has(kind) && toolKinds.length < 4) {
         seenKinds.add(kind);
@@ -609,16 +676,40 @@ export function extractLatestTurnExecutionSignals(steps) {
           );
         }
         for (const [k, v] of Object.entries(args)) {
-          if (typeof v === "string" && PATH_KEYS.has(k.toLowerCase())) {
-            const trimmedPath = v.trim();
+          if (typeof v !== "string") continue;
+          const keyLower = k.toLowerCase();
+
+          if (isExecTool && !ranVerifyCommand && COMMAND_KEYS.has(keyLower)) {
+            if (VERIFY_COMMAND_RE.test(v)) {
+              ranVerifyCommand = true;
+            }
+          }
+
+          if (PATH_KEYS.has(keyLower)) {
+            const trimmedPath = v.trim().replace(/^["']|["']$/g, "");
             if (trimmedPath && !/^https?:\/\//i.test(trimmedPath)) {
               allRawPaths.push(trimmedPath);
             }
-            if (touchedFiles.length < 6) {
-              const safe = sanitizeSafeRelativePath(v);
-              if (safe && !seenFiles.has(safe)) {
-                seenFiles.add(safe);
-                touchedFiles.push(safe);
+            const safe = sanitizeSafeRelativePath(v);
+            if (safe && touchedFiles.length < 6 && !seenFiles.has(safe)) {
+              seenFiles.add(safe);
+              touchedFiles.push(safe);
+            }
+            if (isEditTool && safe) {
+              if (editedFiles.length < 6 && !seenEditedFiles.has(safe)) {
+                seenEditedFiles.add(safe);
+                editedFiles.push(safe);
+              }
+              if (
+                trimmedPath &&
+                !/^https?:\/\//i.test(trimmedPath) &&
+                !/[\r\n]/.test(trimmedPath) &&
+                path.isAbsolute(trimmedPath)
+              ) {
+                const leaf = path.basename(trimmedPath);
+                if (leaf && !SENSITIVE_FILENAME_RE.test(leaf)) {
+                  allEditedRawPaths.push(trimmedPath);
+                }
               }
             }
           }
@@ -642,7 +733,104 @@ export function extractLatestTurnExecutionSignals(steps) {
     if (rawPathsForGitOnly.length >= 8) break;
   }
 
+  const seenEditedRaw = new Set();
+  for (let i = allEditedRawPaths.length - 1; i >= 0; i--) {
+    const rawPath = allEditedRawPaths[i];
+    const normKey = rawPath.replace(/\\/g, "/").toLowerCase();
+    if (seenEditedRaw.has(normKey)) continue;
+    seenEditedRaw.add(normKey);
+    editedRawPathsForUiOnly.push(rawPath);
+    if (editedRawPathsForUiOnly.length >= 3) break;
+  }
+
   return makeSignalsResult();
+}
+
+function setRadarInputsCache(resolvedPath, entry) {
+  if (radarInputsCache.has(resolvedPath)) {
+    radarInputsCache.delete(resolvedPath);
+  } else if (radarInputsCache.size >= RADAR_INPUTS_CACHE_MAX) {
+    const oldestKey = radarInputsCache.keys().next().value;
+    if (oldestKey !== undefined) radarInputsCache.delete(oldestKey);
+  }
+  radarInputsCache.set(resolvedPath, entry);
+}
+
+/**
+ * 轻量缓存读尾（<= 128 KB）：仅用于当前活跃会话的 0ms 本地闭环雷达，文件未变化时零磁盘 I/O
+ */
+export function inspectLatestTurnRadarInputs(transcriptPath) {
+  if (!transcriptPath) return null;
+  const resolvedPath = path.resolve(transcriptPath);
+  let stat;
+  try {
+    stat = fs.statSync(resolvedPath);
+  } catch {
+    radarInputsCache.delete(resolvedPath);
+    return null;
+  }
+  if (!stat.isFile() || stat.size === 0) {
+    radarInputsCache.delete(resolvedPath);
+    return null;
+  }
+
+  const cached = radarInputsCache.get(resolvedPath);
+  if (
+    cached &&
+    cached.mtimeMs === stat.mtimeMs &&
+    cached.size === stat.size &&
+    cached.ctimeMs === stat.ctimeMs &&
+    cached.ino === stat.ino
+  ) {
+    return {
+      executionSignals: cloneExecutionSignals(cached.executionSignals),
+      aiClosingHook: cached.aiClosingHook,
+    };
+  }
+
+  const fd = fs.openSync(resolvedPath, "r");
+  try {
+    const readSize = Math.min(stat.size, RADAR_TAIL_BYTES);
+    const offset = stat.size - readSize;
+    const chunk = readChunkUtf8(fd, offset, readSize);
+    let steps = parseJsonLinesSafe(chunk, offset > 0);
+    if (steps.length === 0 && stat.size > RADAR_TAIL_BYTES) {
+      const biggerSize = Math.min(stat.size, 512 * 1024);
+      const biggerOffset = stat.size - biggerSize;
+      steps = parseJsonLinesSafe(
+        readChunkUtf8(fd, biggerOffset, biggerSize),
+        biggerOffset > 0
+      );
+    }
+    const executionSignals = extractLatestTurnExecutionSignals(steps);
+
+    let aiClosingHook = "";
+    for (let i = steps.length - 1; i >= 0; i--) {
+      if (isFinalPlannerResponseStep(steps[i])) {
+        const cleaned = cleanModelReplyText(steps[i].content);
+        if (cleaned) {
+          aiClosingHook = extractAiClosingHook(cleaned, 360);
+          break;
+        }
+      }
+    }
+
+    setRadarInputsCache(resolvedPath, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      ctimeMs: stat.ctimeMs,
+      ino: stat.ino,
+      executionSignals,
+      aiClosingHook,
+    });
+
+    return {
+      executionSignals: cloneExecutionSignals(executionSignals),
+      aiClosingHook,
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /**
