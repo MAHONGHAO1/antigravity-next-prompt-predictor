@@ -151,9 +151,20 @@ export function buildDomainOverlayBlock(domains = []) {
   return lines.join("\n");
 }
 
-// 轻量 Git 态势内存缓存（按 gitRoot 缓存 5s，避免频繁拉起子进程）
+// 轻量 Git 态势内存缓存（按 gitRoot 缓存 5s，上限 32 条防内存无限增长）
 const gitStateCache = new Map();
 const GIT_CACHE_TTL_MS = 5000;
+const MAX_GIT_CACHE_ENTRIES = 32;
+
+function setGitStateCache(gitRoot, entry) {
+  if (gitStateCache.has(gitRoot)) {
+    gitStateCache.delete(gitRoot);
+  } else if (gitStateCache.size >= MAX_GIT_CACHE_ENTRIES) {
+    const oldestKey = gitStateCache.keys().next().value;
+    if (oldestKey !== undefined) gitStateCache.delete(oldestKey);
+  }
+  gitStateCache.set(gitRoot, entry);
+}
 
 function findGitRootFromPath(rawFilePath) {
   if (typeof rawFilePath !== "string" || !rawFilePath.trim()) return null;
@@ -272,17 +283,17 @@ export function inspectWorkspaceGitState(
       .map((l) => l.trimEnd())
       .filter(Boolean);
     if (lines.length === 0) {
-      gitStateCache.set(gitRoot, { checkedAt: now, state: null });
+      setGitStateCache(gitRoot, { checkedAt: now, state: null });
       return null;
     }
 
     const { branch, ahead, behind } = parseGitStatusBranchHeader(lines[0]);
     const dirtyCount = Math.max(0, lines.length - 1);
     const state = { branch, dirtyCount, ahead, behind };
-    gitStateCache.set(gitRoot, { checkedAt: now, state });
+    setGitStateCache(gitRoot, { checkedAt: now, state });
     return { ...state };
   } catch {
-    gitStateCache.set(gitRoot, { checkedAt: now, state: null });
+    setGitStateCache(gitRoot, { checkedAt: now, state: null });
     return null;
   }
 }

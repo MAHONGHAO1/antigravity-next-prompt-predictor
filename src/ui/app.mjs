@@ -121,8 +121,20 @@ const elKeypadEditor = document.getElementById("keypad-editor");
 const elBtnEditKeypad = document.getElementById("btn-edit-keypad");
 const elToast = document.getElementById("toast-msg");
 
-// 会话级内存缓存：禁止使用 localStorage（sandbox srcdoc iframe 透明源会抛 SecurityError）
+// 会话级内存缓存（上限 24 会话）：禁止使用 localStorage（sandbox srcdoc iframe 透明源会抛 SecurityError）
 const sessionCache = new Map();
+const MAX_SESSION_CACHE_ENTRIES = 24;
+
+function setSessionCache(conversationId, entry) {
+  if (!conversationId) return;
+  if (sessionCache.has(conversationId)) {
+    sessionCache.delete(conversationId);
+  } else if (sessionCache.size >= MAX_SESSION_CACHE_ENTRIES) {
+    const oldestKey = sessionCache.keys().next().value;
+    if (oldestKey !== undefined) sessionCache.delete(oldestKey);
+  }
+  sessionCache.set(conversationId, entry);
+}
 
 const state = {
   connected: false,
@@ -173,7 +185,6 @@ const state = {
   pollInFlight: false,
   predictInFlight: false,
   sendInFlight: false,
-  prefsSaveInFlight: false,
   errorText: "",
 };
 
@@ -192,6 +203,10 @@ let pollTimer = null;
 let pendingInitToolResult = null;
 let latestPredictSeq = 0;
 let inFlightReadyKey = "";
+let inFlightIsDraft = false;
+let latestPrefsSaveSeq = 0;
+let inFlightPrefsSaves = 0;
+let latestSelectorChangeSeq = 0;
 let lastSelectSig = "";
 let selectDirty = false;
 let lastModelSelectSig = "";
@@ -232,9 +247,19 @@ function getDraftExpandHint() {
   return getDraftInfo().text;
 }
 
+function buildCurrentReadyKey() {
+  if (
+    !state.activeConversationId ||
+    typeof state.latestReadyPlannerStepIndex !== "number"
+  ) {
+    return "";
+  }
+  return `${state.activeConversationId}:${state.latestReadyPlannerStepIndex}:${state.selectedModel}:${state.thinkingLevel}:${state.lengthMode}:${state.dualTrack ? "dt" : "st"}`;
+}
+
 function saveCurrentSessionCache() {
   if (!state.activeConversationId) return;
-  sessionCache.set(state.activeConversationId, {
+  setSessionCache(state.activeConversationId, {
     candidates: state.candidates,
     basedOnStepIndex: state.basedOnStepIndex,
     activeCandidateIndex: state.activeCandidateIndex,
@@ -254,6 +279,7 @@ function cancelInFlightPrediction() {
   state.predictInFlight = false;
   state.deepInFlight = false;
   inFlightReadyKey = "";
+  inFlightIsDraft = false;
   state.interactionLocked = false;
   state.pendingDeepResult = null;
   renderUpgradeBanner();
@@ -1117,12 +1143,16 @@ function closeKeypadEditor() {
 
 async function savePrefsToServer(partial) {
   if (!state.connected || !state.hasServerToolsCap) return null;
-  state.prefsSaveInFlight = true;
+  const saveSeq = ++latestPrefsSaveSeq;
+  inFlightPrefsSaves += 1;
   try {
     const res = await app.callServerTool({
       name: "app_save_prefs",
       arguments: partial,
     });
+    if (saveSeq !== latestPrefsSaveSeq) {
+      return null;
+    }
     if (!res?.isError && res?.structuredContent?.prefs) {
       const prefs = res.structuredContent.prefs;
       if (prefs.model) state.selectedModel = prefs.model;
@@ -1138,10 +1168,12 @@ async function savePrefsToServer(partial) {
     showToast(res?.content?.[0]?.text || "保存偏好失败");
     return null;
   } catch (err) {
-    showToast(`保存偏好失败：${err?.message || String(err)}`);
+    if (saveSeq === latestPrefsSaveSeq) {
+      showToast(`保存偏好失败：${err?.message || String(err)}`);
+    }
     return null;
   } finally {
-    state.prefsSaveInFlight = false;
+    inFlightPrefsSaves = Math.max(0, inFlightPrefsSaves - 1);
   }
 }
 
@@ -1305,22 +1337,31 @@ function reportSendFeedback(sentText, explicitOutcome = "") {
 }
 
 const app = new App(
-  { name: "NextPromptPredictor", version: "0.6.0" },
+  { name: "NextPromptPredictor", version: "0.6.1" },
   {},
   { autoResize: false }
 );
 
 function applyPredictionPayload(sc, { forceRefresh = false, cleanDraft = "", silentUpgrade = false } = {}) {
   if (sc.memoryStats) {
+    const prevTotal = state.memoryStats?.total ?? null;
     state.memoryStats = sc.memoryStats;
     renderMemoryBadge();
+    renderMemoryDrawer();
+    if (
+      state.memoryDrawerOpen &&
+      typeof sc.memoryStats.total === "number" &&
+      prevTotal !== sc.memoryStats.total
+    ) {
+      void manageMemory("list");
+    }
   }
   const targetMatchesActive =
     (sc.conversationId || null) === (state.activeConversationId || null);
 
   if (!targetMatchesActive) {
     if (sc.conversationId) {
-      sessionCache.set(sc.conversationId, {
+      setSessionCache(sc.conversationId, {
         candidates: sc.candidates,
         basedOnStepIndex: sc.basedOnStepIndex ?? null,
         activeCandidateIndex: 0,
@@ -1413,8 +1454,10 @@ async function triggerPrediction({
 
   const reqSeq = ++latestPredictSeq;
   inFlightReadyKey = readyKey || "";
-  if (readyKey) {
-    state.lastPredictedReadyKey = readyKey;
+  inFlightIsDraft = Boolean(cleanDraft);
+  const syncedReadyKey = readyKey || buildCurrentReadyKey();
+  if (syncedReadyKey) {
+    state.lastPredictedReadyKey = syncedReadyKey;
   }
 
   // 仅自动预测（非草稿润色/扩写、非手动换一批）且主选强模型且开启双轨时，并发快慢双轨
@@ -1481,6 +1524,7 @@ async function triggerPrediction({
         state.predictInFlight = false;
         state.deepInFlight = false;
         inFlightReadyKey = "";
+        inFlightIsDraft = false;
         renderStatus();
         renderCandidates();
         updateComposerControls();
@@ -1489,7 +1533,7 @@ async function triggerPrediction({
     return;
   }
 
-  // 并发真双轨：快轨 Flash-Lite 3.5 (~1.5s先出) + 慢轨主选强模型（无交互静默升级，有交互锁卡弹提示条）
+  // 并发真双轨：快轨 Flash-Lite 3.5 (~2.8s先出) + 慢轨主选强模型（无交互静默升级，有交互锁卡弹提示条）
   let fastRendered = false;
   let deepSettled = false;
   let fastError = "";
@@ -1619,7 +1663,7 @@ function applyServerState(sc, isInit = false) {
     state.memoryStats = sc.memoryStats;
   }
 
-  if (sc.prefs && !state.prefsSaveInFlight) {
+  if (sc.prefs && inFlightPrefsSaves === 0) {
     if (sc.prefs.model && (!state.prefsHydrated || !modelSelectDirty)) {
       state.selectedModel = sc.prefs.model;
     }
@@ -1651,6 +1695,8 @@ function applyServerState(sc, isInit = false) {
   }
 
   const prevConvId = state.activeConversationId;
+  const prevTurnStatus = state.turnStatus;
+  const prevReadyStepIndex = state.latestReadyPlannerStepIndex;
 
   if (isInit && sc.requestedConversationId) {
     state.initialBoundDone = true;
@@ -1715,6 +1761,27 @@ function applyServerState(sc, isInit = false) {
 
   if (convChanged) {
     restoreSessionCache(state.activeConversationId);
+  } else {
+    const hasActivePredictionOrBanner =
+      state.deepInFlight ||
+      state.predictInFlight ||
+      Boolean(state.pendingDeepResult);
+    const enteredRunning =
+      state.turnStatus === "running" && prevTurnStatus !== "running";
+    const readyStepCleared =
+      prevReadyStepIndex !== null && state.latestReadyPlannerStepIndex === null;
+    const staleTurnPredictionWhileRunning =
+      (state.turnStatus === "running" ||
+        state.latestReadyPlannerStepIndex === null) &&
+      (state.deepInFlight ||
+        Boolean(state.pendingDeepResult) ||
+        (state.predictInFlight && !inFlightIsDraft));
+    if (
+      hasActivePredictionOrBanner &&
+      (enteredRunning || readyStepCleared || staleTurnPredictionWhileRunning)
+    ) {
+      cancelInFlightPrediction();
+    }
   }
 
   renderSessionSelect();
@@ -1728,11 +1795,8 @@ function applyServerState(sc, isInit = false) {
   renderCandidates();
   updateComposerControls();
 
-  if (
-    state.activeConversationId &&
-    typeof state.latestReadyPlannerStepIndex === "number"
-  ) {
-    const readyKey = `${state.activeConversationId}:${state.latestReadyPlannerStepIndex}:${state.selectedModel}:${state.thinkingLevel}:${state.lengthMode}:${state.dualTrack ? "dt" : "st"}`;
+  const readyKey = buildCurrentReadyKey();
+  if (readyKey) {
     const cacheUpToDate =
       state.candidates.length > 0 &&
       state.basedOnStepIndex === state.latestReadyPlannerStepIndex &&
@@ -1953,18 +2017,22 @@ elModelSelect.addEventListener("blur", () => {
 elModelSelect.addEventListener("change", async () => {
   const nextModel = elModelSelect.value;
   if (!nextModel || nextModel === state.selectedModel) return;
+  const changeSeq = ++latestSelectorChangeSeq;
   state.selectedModel = nextModel;
-  state.lastPredictedReadyKey = "";
+  cancelInFlightPrediction();
+  state.lastPredictedReadyKey = buildCurrentReadyKey();
   renderModelSelect();
   renderThinkingSelect();
   await savePrefsToServer({ model: nextModel });
+  if (changeSeq !== latestSelectorChangeSeq) return;
+  state.lastPredictedReadyKey = buildCurrentReadyKey();
   renderModelSelect();
   renderThinkingSelect();
   const draft = getDraftInfo();
   if (state.activeConversationId || draft.text) {
     void triggerPrediction({
       conversationId: state.activeConversationId || "",
-      forceRefresh: true,
+      forceRefresh: false,
       draftHint: draft.text,
       draftMode: draft.mode,
     });
@@ -1979,16 +2047,20 @@ if (elThinkingSelect) {
   elThinkingSelect.addEventListener("change", async () => {
     const nextLevel = elThinkingSelect.value;
     if (!nextLevel || nextLevel === state.thinkingLevel) return;
+    const changeSeq = ++latestSelectorChangeSeq;
     state.thinkingLevel = nextLevel;
-    state.lastPredictedReadyKey = "";
+    cancelInFlightPrediction();
+    state.lastPredictedReadyKey = buildCurrentReadyKey();
     renderThinkingSelect();
     await savePrefsToServer({ thinkingLevel: nextLevel });
+    if (changeSeq !== latestSelectorChangeSeq) return;
+    state.lastPredictedReadyKey = buildCurrentReadyKey();
     renderThinkingSelect();
     const draft = getDraftInfo();
     if (state.activeConversationId || draft.text) {
       void triggerPrediction({
         conversationId: state.activeConversationId || "",
-        forceRefresh: true,
+        forceRefresh: false,
         draftHint: draft.text,
         draftMode: draft.mode,
       });
@@ -2004,16 +2076,20 @@ if (elLengthSelect) {
   elLengthSelect.addEventListener("change", async () => {
     const nextMode = elLengthSelect.value;
     if (!nextMode || nextMode === state.lengthMode) return;
+    const changeSeq = ++latestSelectorChangeSeq;
     state.lengthMode = nextMode;
-    state.lastPredictedReadyKey = "";
+    cancelInFlightPrediction();
+    state.lastPredictedReadyKey = buildCurrentReadyKey();
     renderLengthSelect();
     await savePrefsToServer({ lengthMode: nextMode });
+    if (changeSeq !== latestSelectorChangeSeq) return;
+    state.lastPredictedReadyKey = buildCurrentReadyKey();
     renderLengthSelect();
     const draft = getDraftInfo();
     if (state.activeConversationId || draft.text) {
       void triggerPrediction({
         conversationId: state.activeConversationId || "",
-        forceRefresh: true,
+        forceRefresh: false,
         draftHint: draft.text,
         draftMode: draft.mode,
       });
@@ -2118,8 +2194,22 @@ if (elChkDualTrack) {
   elChkDualTrack.addEventListener("change", async () => {
     const nextDual = Boolean(elChkDualTrack.checked);
     state.dualTrack = nextDual;
+    const shouldSyncReadyKey =
+      state.isDraftExpand ||
+      (state.candidates.length > 0 &&
+        typeof state.latestReadyPlannerStepIndex === "number" &&
+        state.basedOnStepIndex === state.latestReadyPlannerStepIndex) ||
+      Boolean(state.errorText);
+    if (shouldSyncReadyKey) {
+      const syncKey = buildCurrentReadyKey();
+      if (syncKey) state.lastPredictedReadyKey = syncKey;
+    }
     await savePrefsToServer({ dualTrack: nextDual });
-    showToast(nextDual ? "已开启极速双轨 (~1.5s先出)" : "已切换为强模型单轨");
+    if (shouldSyncReadyKey) {
+      const syncKey = buildCurrentReadyKey();
+      if (syncKey) state.lastPredictedReadyKey = syncKey;
+    }
+    showToast(nextDual ? "已开启极速双轨 (~2.8s先出)" : "已切换为强模型单轨");
   });
 }
 
@@ -2166,6 +2256,27 @@ elBtnSend.addEventListener("click", () => {
   void sendCurrentInput();
 });
 
+const SHIFTED_DIGIT_KEY_MAP = { "!": 0, "@": 1, "#": 2, $: 3 };
+
+function parseCandidateShortcutIndex(e) {
+  const codeMatch =
+    typeof e.code === "string"
+      ? /^(?:Digit|Numpad)([1-4])$/.exec(e.code)
+      : null;
+  if (codeMatch) {
+    return Number(codeMatch[1]) - 1;
+  }
+  if (typeof e.key === "string") {
+    if (/^[1-4]$/.test(e.key)) {
+      return Number(e.key) - 1;
+    }
+    if (Object.prototype.hasOwnProperty.call(SHIFTED_DIGIT_KEY_MAP, e.key)) {
+      return SHIFTED_DIGIT_KEY_MAP[e.key];
+    }
+  }
+  return -1;
+}
+
 document.addEventListener("keydown", (e) => {
   if (state.keypadEditorOpen) return;
 
@@ -2185,18 +2296,20 @@ document.addEventListener("keydown", (e) => {
     return;
   }
 
-  // Alt+1~4 快速选卡填入；Alt+Shift+1~4 直接发送对应候选卡
-  if (e.altKey && !e.ctrlKey && !e.metaKey && /^[1-4]$/.test(e.key)) {
-    const idx = Number(e.key) - 1;
-    if (idx < state.candidates.length) {
-      e.preventDefault();
-      if (e.shiftKey) {
-        void sendCandidateDirectly(idx);
-      } else {
-        selectCandidate(idx, true);
+  // Alt+1~4 快速选卡填入；Alt+Shift+1~4 直接发送对应候选卡（兼容 QWERTY 下 Shift+1..4 产出 !/@/#/$）
+  if (e.altKey && !e.ctrlKey && !e.metaKey) {
+    const idx = parseCandidateShortcutIndex(e);
+    if (idx >= 0) {
+      if (idx < state.candidates.length) {
+        e.preventDefault();
+        if (e.shiftKey) {
+          void sendCandidateDirectly(idx);
+        } else {
+          selectCandidate(idx, true);
+        }
       }
+      return;
     }
-    return;
   }
 
   // Alt+Enter：输入框有草稿时立即触发扩写/专业润色

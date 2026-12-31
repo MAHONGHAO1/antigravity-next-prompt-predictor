@@ -4,6 +4,7 @@ import path from "node:path";
 import {
   DEFAULT_PLUGIN_DATA_PERSONA_PATH,
   PROJECT_ROOT,
+  isPathInsideDir,
   resolveDataDirEnv,
 } from "./persona.mjs";
 
@@ -16,6 +17,26 @@ export const MAX_MEMORY_ENTRIES = 60;
 export const MAX_PINNED_ENTRIES = 12;
 const EXPLICIT_TO_PASSIVE_MERGE_WINDOW_MS = 30 * 60 * 1000;
 let atomicTmpSeq = 0;
+
+const styleMemoryCache = new Map();
+const MAX_MEMORY_CACHE_ENTRIES = 16;
+
+function cloneMemoryEntries(entries) {
+  return entries.map((e) => ({
+    ...e,
+    domains: Array.isArray(e.domains) ? [...e.domains] : [],
+  }));
+}
+
+function setStyleMemoryCache(resolvedPath, entry) {
+  if (styleMemoryCache.has(resolvedPath)) {
+    styleMemoryCache.delete(resolvedPath);
+  } else if (styleMemoryCache.size >= MAX_MEMORY_CACHE_ENTRIES) {
+    const oldest = styleMemoryCache.keys().next().value;
+    if (oldest !== undefined) styleMemoryCache.delete(oldest);
+  }
+  styleMemoryCache.set(resolvedPath, entry);
+}
 
 // 高频中英概念同义词表（零外部网络延迟，解决中文同义改写 2-gram 召回盲区）
 const CONCEPT_SYNONYM_GROUPS = [
@@ -83,7 +104,7 @@ export function resolveMemoryPath({
   if (personaPath) {
     const resolvedPersona = path.resolve(personaPath);
     const repoConfigDir = path.resolve(PROJECT_ROOT, "config");
-    if (!resolvedPersona.startsWith(repoConfigDir)) {
+    if (!isPathInsideDir(resolvedPersona, repoConfigDir)) {
       return path.join(path.dirname(resolvedPersona), "style_memory.jsonl");
     }
   }
@@ -188,9 +209,29 @@ function isGoodMemoryReply(text) {
 }
 
 export function loadStyleMemory(memoryPath = DEFAULT_STYLE_MEMORY_PATH) {
-  if (!memoryPath || !fs.existsSync(memoryPath)) return [];
+  if (!memoryPath) return [];
+  const resolvedPath = path.resolve(memoryPath);
+  let st;
   try {
-    const raw = fs.readFileSync(memoryPath, "utf8");
+    st = fs.statSync(resolvedPath);
+  } catch {
+    styleMemoryCache.delete(resolvedPath);
+    return [];
+  }
+
+  const cached = styleMemoryCache.get(resolvedPath);
+  if (
+    cached &&
+    cached.mtimeMs === st.mtimeMs &&
+    cached.ctimeMs === st.ctimeMs &&
+    cached.size === st.size &&
+    cached.ino === st.ino
+  ) {
+    return cloneMemoryEntries(cached.entries);
+  }
+
+  try {
+    const raw = fs.readFileSync(resolvedPath, "utf8");
     const entries = [];
     for (const line of raw.split(/\r?\n/)) {
       const trimmed = line.trim();
@@ -211,8 +252,16 @@ export function loadStyleMemory(memoryPath = DEFAULT_STYLE_MEMORY_PATH) {
         // 忽略损坏单行
       }
     }
-    return entries;
+    setStyleMemoryCache(resolvedPath, {
+      mtimeMs: st.mtimeMs,
+      ctimeMs: st.ctimeMs,
+      size: st.size,
+      ino: st.ino,
+      entries,
+    });
+    return cloneMemoryEntries(entries);
   } catch {
+    styleMemoryCache.delete(resolvedPath);
     return [];
   }
 }
@@ -240,7 +289,8 @@ function pruneMemoryEntries(entries) {
 }
 
 function writeMemoryEntriesAtomic(memoryPath, entries) {
-  const dir = path.dirname(memoryPath);
+  const resolvedPath = path.resolve(memoryPath);
+  const dir = path.dirname(resolvedPath);
   fs.mkdirSync(dir, { recursive: true });
   const pruned = pruneMemoryEntries(entries);
   const content =
@@ -249,8 +299,19 @@ function writeMemoryEntriesAtomic(memoryPath, entries) {
     dir,
     `.style_memory.${process.pid}.${Date.now()}.${++atomicTmpSeq}.tmp`
   );
-  fs.writeFileSync(tmpPath, content, "utf8");
-  fs.renameSync(tmpPath, memoryPath);
+  try {
+    fs.writeFileSync(tmpPath, content, "utf8");
+    fs.renameSync(tmpPath, resolvedPath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // 忽略临时文件清理失败
+    }
+    throw err;
+  } finally {
+    styleMemoryCache.delete(resolvedPath);
+  }
 }
 
 /**

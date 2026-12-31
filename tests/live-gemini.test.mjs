@@ -12,7 +12,7 @@ import {
   resolveGeminiApiKey,
 } from "../src/core.mjs";
 
-test("live: v0.6.0 已安装插件真实读取本地 brain 并对比 track=fast (Flash-Lite 3.5) 与 track=deep (强推理模型) 耗时与候选质量", async (t) => {
+test("live: v0.6.1 已安装插件真实读取本地 brain 并对比 track=fast (Flash-Lite 3.5) 与 track=deep (强推理模型) 耗时与候选质量", async (t) => {
   const apiKey = resolveGeminiApiKey();
   if (!apiKey) {
     t.skip("未检测到 GEMINI_API_KEY，跳过线上联调测试");
@@ -45,7 +45,7 @@ test("live: v0.6.0 已安装插件真实读取本地 brain 并对比 track=fast 
   assert.ok(fs.existsSync(installedServer), "请先运行 npm run install:plugin");
 
   const client = new Client(
-    { name: "npp-live-smoke", version: "0.6.0" },
+    { name: "npp-live-smoke", version: "0.6.1" },
     { capabilities: {} }
   );
   const transport = new StdioClientTransport({
@@ -135,10 +135,10 @@ test("live: v0.6.0 已安装插件真实读取本地 brain 并对比 track=fast 
       : "git=无";
 
     console.log(
-      `[live v0.6.0] 实测通过: "${targetConv.title}" (step #${deepPred.basedOnStepIndex}, ${deepPred.turnCountUsed} 轮, 领域=${domainTag}, ${gitTag}, defaultModel=${GEMINI_MODEL})`
+      `[live v0.6.1] 实测通过: "${targetConv.title}" (step #${deepPred.basedOnStepIndex}, ${deepPred.turnCountUsed} 轮, 领域=${domainTag}, ${gitTag}, defaultModel=${GEMINI_MODEL})`
     );
     console.log(
-      `[live v0.6.0] 延迟对比: fast=${fastMs}ms (wall ${fastWallMs}ms, used=${fastPred.model}, api=${fastPred.apiUsed}, thinking=${fastPred.effectiveThinkingLevel || fastPred.thinkingLevel}) vs deep=${deepMs}ms (wall ${deepWallMs}ms, requested=${deepPred.requestedModel || deepPred.model}, used=${deepPred.model}, api=${deepPred.apiUsed}, thinking=${deepPred.effectiveThinkingLevel || deepPred.thinkingLevel}, fallback=${Boolean(deepPred.fallbackUsed)}${deepPred.fallbackReason ? `:${deepPred.fallbackReason}` : ""})`
+      `[live v0.6.1] 延迟对比: fast=${fastMs}ms (wall ${fastWallMs}ms, used=${fastPred.model}, api=${fastPred.apiUsed}, thinking=${fastPred.effectiveThinkingLevel || fastPred.thinkingLevel}) vs deep=${deepMs}ms (wall ${deepWallMs}ms, requested=${deepPred.requestedModel || deepPred.model}, used=${deepPred.model}, api=${deepPred.apiUsed}, thinking=${deepPred.effectiveThinkingLevel || deepPred.thinkingLevel}, fallback=${Boolean(deepPred.fallbackUsed)}${deepPred.fallbackReason ? `:${deepPred.fallbackReason}` : ""})`
     );
     console.log("  --- track=fast (Flash-Lite 3.5) ---");
     for (const c of fastPred.candidates) {

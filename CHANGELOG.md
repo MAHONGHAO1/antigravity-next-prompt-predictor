@@ -2,6 +2,21 @@
 
 本文件按「新增」「调整与优化」「修复」「移除」四栏记录每个版本的实际变动，未发生的栏目不列出。
 
+## v0.6.1（2026-12-31）
+
+### 修复
+- **修复标准键盘 `Alt+Shift+1~4` 快捷键失效（`src/ui/app.mjs`）**：优先从 `e.code`（`Digit1~4` / `Numpad1~4`）解析候选编号，再回退到 `e.key`（含 `!/@/#/$` 映射），解决标准 QWERTY 键盘下 `Shift+1..4` 产出符号导致快捷键不可达的问题。
+- **修复草稿扩写/润色与双轨开关被轮询覆盖及保存期竞态（`src/ui/app.mjs`）**：切换模型、思考深度或详略档位时先取消在途预测再保存偏好，并通过 `buildCurrentReadyKey()` 同步 `lastPredictedReadyKey`（同时覆盖草稿扩写/润色与 `#chk-dual-track` 切换），避免 2.5s 自动轮询覆写草稿结果、并发重复请求或在报错后反复自动重试。
+- **修复主对话直接回复后残留深度轨与旧横幅（`src/ui/app.mjs`）**：轮询观测到当前会话切入 `running` 或就绪步号清空时，立即取消过期预测并收起 `#upgrade-banner`，防止上一轮深度版结果在新一轮执行中弹出或静默覆盖。
+- **统一耗时口径与插件简介（`plugin/plugin.json`、`src/ui/app.mjs`）**：将极速双轨首屏耗时提示与插件简介统一为实测口径 `~2.8s`，精简插件市场描述文案。
+
+### 调整与优化
+- **切换档位复用服务端缓存（`src/ui/app.mjs`）**：切换模型、思考深度与详略档位改为 `forceRefresh: false`，在 `自适应 ↔ 深度` 来回切换时直接命中同参数服务端缓存，减少重复请求。
+- **记忆抽屉即时联动与偏好保存并发保护（`src/ui/app.mjs`）**：展开记忆抽屉时若收到新的 `memoryStats` 总条数变化自动静默刷新列表；将单布尔 `prefsSaveInFlight` 改为单调序号 + 在途计数，避免连续快速保存偏好时旧响应覆盖新值。
+- **内存缓存上限与轮询文件 `stat` 缓存（`src/gemini.mjs`、`src/context-intel.mjs`、`src/ui/app.mjs`、`src/persona.mjs`、`src/prefs.mjs`、`src/memory.mjs`）**：为 `lastPredictionByConv`（32）、`gitStateCache`（32）、`sessionCache`（24）补齐最旧键淘汰上限；为 `ensurePersonaFile`、`loadUiPrefs`、`loadStyleMemory` 增加基于 `(path, mtimeMs, size)` 的读盘缓存（返回深拷贝且写盘立即失效），减少 2.5s 轮询磁盘读取。
+- **原子写盘异常清理与跨平台路径判定（`src/prefs.mjs`、`src/memory.mjs`、`src/persona.mjs`）**：`saveUiPrefs` 与 `writeMemoryEntriesAtomic` 写盘/重命名异常时自动清理遗留 `.tmp` 临时文件并补齐递增序号；用基于 `path.relative` 且兼容 Windows 大小写的 `isPathInsideDir` 替代前缀字符串判断。
+- **超时期望与文档口径对齐（`src/gemini.mjs`）**：将 `medium` 思考档主模型超时从 `12s` 提升至 `15s`，并把 `deep` 深度模式中文硬上限提示词统一为 `60～160 字（硬上限 180 字）` 与 README 保持一致。
+
 ## v0.6.0（2026-12-31）
 
 ### 新增

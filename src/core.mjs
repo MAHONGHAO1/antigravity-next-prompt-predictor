@@ -5,6 +5,7 @@ export {
   DEFAULT_TEMPLATE_PERSONA_PATH as DEFAULT_PERSONA_PATH,
   PROJECT_ROOT,
   ensurePersonaFile,
+  isPathInsideDir,
   resolveDataDirEnv,
   resolvePersonaPaths,
 } from "./persona.mjs";

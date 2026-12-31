@@ -8,6 +8,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
   DEFAULT_QUICK_PHRASES,
+  DEFAULT_STYLE_MEMORY_PATH,
+  DEFAULT_UI_PREFS_PATH,
   FAST_TRACK_MODEL,
   GEMINI_MODEL,
   MAX_MEMORY_ENTRIES,
@@ -27,6 +29,7 @@ import {
   getTranscriptPath,
   inspectTranscriptSummary,
   inspectWorkspaceGitState,
+  isPathInsideDir,
   listStyleMemoryEntries,
   listTopLevelConversations,
   loadStyleMemory,
@@ -603,6 +606,106 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
         path.resolve(overrideMemory),
         "PREDICTOR_MEMORY_PATH 单文件覆写必须高于 PREDICTOR_DATA_DIR"
       );
+
+      // Windows 兼容目录边界校验（isPathInsideDir + resolvePrefsPath / resolveMemoryPath 防兄弟目录前缀误判与大小写差异）
+      delete process.env.PREDICTOR_DATA_DIR;
+      delete process.env.PREDICTOR_PERSONA_PATH;
+      delete process.env.PREDICTOR_PREFS_PATH;
+      delete process.env.PREDICTOR_MEMORY_PATH;
+
+      const repoConfigDir = path.resolve(PROJECT_ROOT, "config");
+      const insideRepoConfigPersona = path.join(repoConfigDir, "persona_prompt.md");
+      const siblingConfigDir = path.resolve(PROJECT_ROOT, "config-user");
+      const siblingConfigPersona = path.join(siblingConfigDir, "persona_prompt.md");
+      const escapedConfigPersona = path.join(
+        repoConfigDir,
+        "..",
+        "config-user",
+        "persona_prompt.md"
+      );
+
+      assert.equal(isPathInsideDir(insideRepoConfigPersona, repoConfigDir), true);
+      assert.equal(isPathInsideDir(repoConfigDir, repoConfigDir), true);
+      assert.equal(
+        isPathInsideDir(siblingConfigPersona, repoConfigDir),
+        false,
+        "兄弟目录 config-user 不得被 startsWith 前缀误判为在 config 目录内"
+      );
+      assert.equal(isPathInsideDir(escapedConfigPersona, repoConfigDir), false);
+
+      assert.equal(
+        resolvePrefsPath({ personaPath: insideRepoConfigPersona }),
+        DEFAULT_UI_PREFS_PATH,
+        "repo config/ 内的默认模板画像应回落到 DEFAULT_UI_PREFS_PATH"
+      );
+      assert.equal(
+        resolveMemoryPath({ personaPath: insideRepoConfigPersona }),
+        DEFAULT_STYLE_MEMORY_PATH,
+        "repo config/ 内的默认模板画像应回落到 DEFAULT_STYLE_MEMORY_PATH"
+      );
+      assert.equal(
+        resolvePrefsPath({ personaPath: siblingConfigPersona }),
+        path.join(siblingConfigDir, "ui_prefs.json"),
+        "config-user/ 兄弟目录中的画像应将 ui_prefs.json 放在其同目录"
+      );
+      assert.equal(
+        resolveMemoryPath({ personaPath: siblingConfigPersona }),
+        path.join(siblingConfigDir, "style_memory.jsonl"),
+        "config-user/ 兄弟目录中的画像应将 style_memory.jsonl 放在其同目录"
+      );
+
+      if (process.platform === "win32") {
+        const swappedDriveRoot =
+          PROJECT_ROOT[0] === PROJECT_ROOT[0].toUpperCase()
+            ? PROJECT_ROOT[0].toLowerCase() + PROJECT_ROOT.slice(1)
+            : PROJECT_ROOT[0].toUpperCase() + PROJECT_ROOT.slice(1);
+        const mixedCaseInside = path.join(
+          swappedDriveRoot,
+          "CONFIG",
+          "persona_prompt.md"
+        );
+        const mixedCaseSibling = path.join(
+          swappedDriveRoot,
+          "CONFIG-USER",
+          "persona_prompt.md"
+        );
+        const otherDrive = PROJECT_ROOT[0].toUpperCase() === "Z" ? "Y:" : "Z:";
+
+        assert.equal(
+          isPathInsideDir(mixedCaseInside, repoConfigDir),
+          true,
+          "Windows 下盘符与目录名大小写差异仍应准确识别在 config 目录内"
+        );
+        assert.equal(
+          isPathInsideDir(mixedCaseSibling, repoConfigDir),
+          false,
+          "Windows 下大写兄弟目录 CONFIG-USER 不得误判为在 config 内"
+        );
+        assert.equal(
+          isPathInsideDir(
+            path.join(`${otherDrive}${path.sep}`, "config", "persona_prompt.md"),
+            repoConfigDir
+          ),
+          false,
+          "Windows 下跨盘符路径不得误判为在 config 内"
+        );
+        assert.equal(
+          resolvePrefsPath({ personaPath: mixedCaseInside }),
+          DEFAULT_UI_PREFS_PATH
+        );
+        assert.equal(
+          resolveMemoryPath({ personaPath: mixedCaseInside }),
+          DEFAULT_STYLE_MEMORY_PATH
+        );
+        assert.equal(
+          resolvePrefsPath({ personaPath: mixedCaseSibling }).toLowerCase(),
+          path.join(siblingConfigDir, "ui_prefs.json").toLowerCase()
+        );
+        assert.equal(
+          resolveMemoryPath({ personaPath: mixedCaseSibling }).toLowerCase(),
+          path.join(siblingConfigDir, "style_memory.jsonl").toLowerCase()
+        );
+      }
     } finally {
       for (const [k, v] of Object.entries(prevEnv)) {
         if (v === undefined) delete process.env[k];
@@ -746,6 +849,139 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
     assert.equal(loadUiPrefs(prefsPath).thinkingLevel, "high");
     assert.equal(loadUiPrefs(prefsPath).lengthMode, "deep");
     assert.equal(loadUiPrefs(prefsPath).dualTrack, false);
+
+    // P2-4 回归：loadUiPrefs 与 loadStyleMemory 的 mtimeMs 缓存命中、克隆隔离及 save/record/delete 即时失效
+    const cachePrefsPath = path.join(dataDir, "cache_ui_prefs.json");
+    const cacheMemPath = path.join(dataDir, "cache_style_memory.jsonl");
+    const resolvedCachePrefs = path.resolve(cachePrefsPath);
+    const resolvedCacheMem = path.resolve(cacheMemPath);
+    let prefsDiskReads = 0;
+    let memDiskReads = 0;
+    const origReadFileSync = fs.readFileSync;
+    fs.readFileSync = function spyReadFileSync(filePath, ...rest) {
+      if (typeof filePath === "string") {
+        const resolved = path.resolve(filePath);
+        if (resolved === resolvedCachePrefs) prefsDiskReads += 1;
+        else if (resolved === resolvedCacheMem) memDiskReads += 1;
+      }
+      return origReadFileSync.call(this, filePath, ...rest);
+    };
+    try {
+      saveUiPrefs(cachePrefsPath, {
+        model: "gemini-4-hydrogen",
+        thinkingLevel: "medium",
+        lengthMode: "adaptive",
+        dualTrack: true,
+      });
+      assert.equal(prefsDiskReads, 0);
+
+      const loadedPrefs1 = loadUiPrefs(cachePrefsPath);
+      assert.equal(prefsDiskReads, 1, "首次 loadUiPrefs 应读盘 1 次");
+      // 篡改返回对象不得污染内部缓存
+      loadedPrefs1.model = "mutated-model";
+      loadedPrefs1.quickPhrases[0].label = "mutated-label";
+
+      const loadedPrefs2 = loadUiPrefs(cachePrefsPath);
+      assert.equal(prefsDiskReads, 1, "mtimeMs/size 未变时 loadUiPrefs 必须命中缓存不重复读盘");
+      assert.equal(loadedPrefs2.model, "gemini-4-hydrogen");
+      assert.equal(loadedPrefs2.quickPhrases[0].label, "确认开工");
+
+      // saveUiPrefs 必须立即失效缓存，即使在同一毫秒内再次 loadUiPrefs 也能读到新值
+      saveUiPrefs(cachePrefsPath, {
+        model: "gemini-3.8-flash",
+        lengthMode: "concise",
+        dualTrack: false,
+      });
+      const loadedPrefs3 = loadUiPrefs(cachePrefsPath);
+      assert.equal(prefsDiskReads, 2, "saveUiPrefs 失效缓存后首次 loadUiPrefs 应重新读盘");
+      assert.equal(loadedPrefs3.model, "gemini-3.8-flash");
+      assert.equal(loadedPrefs3.lengthMode, "concise");
+      assert.equal(loadedPrefs3.dualTrack, false);
+
+      const loadedPrefs4 = loadUiPrefs(cachePrefsPath);
+      assert.equal(prefsDiskReads, 2, "新缓存建立后再次 loadUiPrefs 应继续命中缓存");
+      assert.equal(loadedPrefs4.model, "gemini-3.8-flash");
+
+      // 文件删除后应立刻清缓存回退默认
+      fs.unlinkSync(cachePrefsPath);
+      assert.equal(loadUiPrefs(cachePrefsPath).model, GEMINI_MODEL);
+
+      // loadStyleMemory mtimeMs 缓存命中、克隆隔离与 record/delete 即时失效
+      const cacheRec1 = recordStyleMemory(cacheMemPath, {
+        conversationId: FIXTURE_IDS.mainReady,
+        stepIndex: 1,
+        outcome: "exact_hit",
+        aiHook: "方案已出，是否直接改？",
+        userReply: "缓存验证第一条：按最小方案改完跑单测。",
+        domains: ["engineering"],
+      });
+      assert.equal(cacheRec1.recorded, true);
+      assert.equal(memDiskReads, 1, "recordStyleMemory 后 computeMemoryStats 应从新文件读盘 1 次");
+
+      const memLoad1 = loadStyleMemory(cacheMemPath);
+      assert.equal(memDiskReads, 1, "未变更时 loadStyleMemory 必须命中 mtimeMs 缓存");
+      assert.equal(memLoad1.length, 1);
+      // 篡改返回数组与嵌套 domains 不得污染内部缓存
+      memLoad1[0].userReply = "MUTATED_REPLY";
+      memLoad1[0].domains.push("mutated_domain");
+      memLoad1.push({ id: "fake", userReply: "fake" });
+
+      const memLoad2 = loadStyleMemory(cacheMemPath);
+      assert.equal(memDiskReads, 1, "克隆隔离校验期间仍应命中缓存");
+      assert.equal(memLoad2.length, 1);
+      assert.equal(memLoad2[0].userReply, "缓存验证第一条：按最小方案改完跑单测。");
+      assert.deepEqual(memLoad2[0].domains, ["engineering"]);
+
+      // recordStyleMemory 写入第二条后必须立即失效缓存并反映新条数
+      const cacheRec2 = recordStyleMemory(cacheMemPath, {
+        conversationId: FIXTURE_IDS.mainReady,
+        stepIndex: 2,
+        outcome: "self_written",
+        aiHook: "测试已通过，是否提交？",
+        userReply: "缓存验证第二条：贴一下 diff 清单再提交。",
+        domains: ["engineering"],
+      });
+      assert.equal(cacheRec2.recorded, true);
+      assert.equal(cacheRec2.stats.total, 2);
+      assert.equal(memDiskReads, 2, "二次 recordStyleMemory 失效缓存后应重读新文件");
+      assert.equal(loadStyleMemory(cacheMemPath).length, 2);
+      assert.equal(memDiskReads, 2, "二次记录后再次 loadStyleMemory 应命中新缓存");
+
+      // deleteStyleMemory 删除后必须立即失效缓存并反映删除结果
+      const cacheDel = deleteStyleMemory(cacheMemPath, cacheRec1.entry.id);
+      assert.equal(cacheDel.ok, true);
+      assert.equal(cacheDel.stats.total, 1);
+      assert.equal(memDiskReads, 3, "deleteStyleMemory 失效缓存后应重读新文件");
+      const afterDelLoad = loadStyleMemory(cacheMemPath);
+      assert.equal(memDiskReads, 3, "删除后再次 loadStyleMemory 应命中新缓存");
+      assert.equal(afterDelLoad.length, 1);
+      assert.equal(afterDelLoad[0].id, cacheRec2.entry.id);
+
+      // 外部修改文件后 mtime/size 变化应自动失效缓存
+      fs.appendFileSync(
+        cacheMemPath,
+        `${JSON.stringify({
+          id: "m_ext_1",
+          ts: new Date().toISOString(),
+          convId: FIXTURE_IDS.mainReady,
+          stepIndex: 3,
+          outcome: "self_written",
+          aiHook: "外部写入检查",
+          userReply: "外部变更后应自动穿透缓存。",
+          domains: ["engineering"],
+          pinned: false,
+        })}\n`,
+        "utf8"
+      );
+      const afterExtLoad = loadStyleMemory(cacheMemPath);
+      assert.equal(memDiskReads, 4, "外部修改文件后 stat 变化应自动触发重读");
+      assert.equal(afterExtLoad.length, 2);
+
+      fs.unlinkSync(cacheMemPath);
+      assert.deepEqual(loadStyleMemory(cacheMemPath), []);
+    } finally {
+      fs.readFileSync = origReadFileSync;
+    }
 
     // 强模型优先级联：4-neon (interactions 429) -> 4-hydrogen (generateContent 200, 过滤 thought part)
     let callCount = 0;
@@ -1470,7 +1706,7 @@ test("4. 打包后 dist/server.cjs MCP stdio 握手、工具名 <=64 字符、AP
   assert.ok(fs.existsSync(distHtml), "dist/app.html 应已构建");
 
   const client = new Client(
-    { name: "npp-offline-smoke", version: "0.6.0" },
+    { name: "npp-offline-smoke", version: "0.6.1" },
     { capabilities: {} }
   );
   const transport = new StdioClientTransport({

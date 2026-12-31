@@ -3,6 +3,7 @@ import path from "node:path";
 import {
   DEFAULT_PLUGIN_DATA_PERSONA_PATH,
   PROJECT_ROOT,
+  isPathInsideDir,
   resolveDataDirEnv,
 } from "./persona.mjs";
 import {
@@ -80,6 +81,30 @@ const VALID_THINKING_IDS = new Set(THINKING_LEVEL_OPTIONS.map((t) => t.id));
 const VALID_LENGTH_IDS = new Set(LENGTH_MODE_OPTIONS.map((m) => m.id));
 const MODEL_ID_RE = /^[a-z0-9][a-z0-9._-]{1,64}$/i;
 
+const uiPrefsCache = new Map();
+const MAX_PREFS_CACHE_ENTRIES = 16;
+let atomicPrefsTmpSeq = 0;
+
+function cloneUiPrefs(prefs) {
+  return {
+    model: prefs.model,
+    thinkingLevel: prefs.thinkingLevel,
+    lengthMode: prefs.lengthMode,
+    dualTrack: prefs.dualTrack,
+    quickPhrases: prefs.quickPhrases.map((p) => ({ ...p })),
+  };
+}
+
+function setUiPrefsCache(resolvedPath, entry) {
+  if (uiPrefsCache.has(resolvedPath)) {
+    uiPrefsCache.delete(resolvedPath);
+  } else if (uiPrefsCache.size >= MAX_PREFS_CACHE_ENTRIES) {
+    const oldest = uiPrefsCache.keys().next().value;
+    if (oldest !== undefined) uiPrefsCache.delete(oldest);
+  }
+  uiPrefsCache.set(resolvedPath, entry);
+}
+
 /**
  * 解析持久化偏好文件路径（PREDICTOR_PREFS_PATH > PREDICTOR_DATA_DIR/ui_prefs.json > CLI --prefs > ${PLUGIN_DATA}/ui_prefs.json）
  */
@@ -102,7 +127,7 @@ export function resolvePrefsPath({ prefsArg = "", personaPath = "" } = {}) {
   if (personaPath) {
     const resolvedPersona = path.resolve(personaPath);
     const repoConfigDir = path.resolve(PROJECT_ROOT, "config");
-    if (!resolvedPersona.startsWith(repoConfigDir)) {
+    if (!isPathInsideDir(resolvedPersona, repoConfigDir)) {
       return path.join(path.dirname(resolvedPersona), "ui_prefs.json");
     }
   }
@@ -172,14 +197,35 @@ export function loadUiPrefs(prefsPath = DEFAULT_UI_PREFS_PATH) {
     quickPhrases: DEFAULT_QUICK_PHRASES.map((p) => ({ ...p })),
   };
 
-  if (!prefsPath || !fs.existsSync(prefsPath)) {
+  if (!prefsPath) {
     return defaults;
   }
 
+  const resolvedPath = path.resolve(prefsPath);
+  let st;
   try {
-    const raw = fs.readFileSync(prefsPath, "utf8");
+    st = fs.statSync(resolvedPath);
+  } catch {
+    uiPrefsCache.delete(resolvedPath);
+    return defaults;
+  }
+
+  const cached = uiPrefsCache.get(resolvedPath);
+  if (
+    cached &&
+    cached.mtimeMs === st.mtimeMs &&
+    cached.ctimeMs === st.ctimeMs &&
+    cached.size === st.size &&
+    cached.ino === st.ino
+  ) {
+    return cloneUiPrefs(cached.prefs);
+  }
+
+  try {
+    const raw = fs.readFileSync(resolvedPath, "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object") {
+      uiPrefsCache.delete(resolvedPath);
       return defaults;
     }
 
@@ -201,7 +247,7 @@ export function loadUiPrefs(prefsPath = DEFAULT_UI_PREFS_PATH) {
       ? DEFAULT_QUICK_PHRASES.map((p) => ({ ...p }))
       : normalizeQuickPhrases(parsed.quickPhrases);
 
-    return {
+    const loaded = {
       model,
       thinkingLevel: normalizeThinkingLevel(parsed.thinkingLevel),
       lengthMode: normalizeLengthModePref(parsed.lengthMode),
@@ -209,7 +255,17 @@ export function loadUiPrefs(prefsPath = DEFAULT_UI_PREFS_PATH) {
         typeof parsed.dualTrack === "boolean" ? parsed.dualTrack : true,
       quickPhrases,
     };
+
+    setUiPrefsCache(resolvedPath, {
+      mtimeMs: st.mtimeMs,
+      ctimeMs: st.ctimeMs,
+      size: st.size,
+      ino: st.ino,
+      prefs: loaded,
+    });
+    return cloneUiPrefs(loaded);
   } catch {
+    uiPrefsCache.delete(resolvedPath);
     return defaults;
   }
 }
@@ -243,14 +299,26 @@ export function saveUiPrefs(prefsPath = DEFAULT_UI_PREFS_PATH, partial = {}) {
         : current.quickPhrases,
   };
 
-  const dir = path.dirname(prefsPath);
+  const resolvedPath = path.resolve(prefsPath);
+  const dir = path.dirname(resolvedPath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = path.join(
     dir,
-    `.ui_prefs.${process.pid}.${Date.now()}.tmp`
+    `.ui_prefs.${process.pid}.${Date.now()}.${++atomicPrefsTmpSeq}.tmp`
   );
-  fs.writeFileSync(tmpPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-  fs.renameSync(tmpPath, prefsPath);
+  try {
+    fs.writeFileSync(tmpPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+    fs.renameSync(tmpPath, resolvedPath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // 忽略临时文件清理失败
+    }
+    throw err;
+  } finally {
+    uiPrefsCache.delete(resolvedPath);
+  }
 
-  return next;
+  return cloneUiPrefs(next);
 }

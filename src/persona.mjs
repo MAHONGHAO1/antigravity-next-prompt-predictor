@@ -21,6 +21,43 @@ export const DEFAULT_PLUGIN_DATA_PERSONA_PATH = path.join(
   "persona_prompt.md"
 );
 
+const personaCheckedCache = new Map();
+const MAX_PERSONA_CACHE_ENTRIES = 16;
+
+function setPersonaCheckedCache(resolvedPath, entry) {
+  if (personaCheckedCache.has(resolvedPath)) {
+    personaCheckedCache.delete(resolvedPath);
+  } else if (personaCheckedCache.size >= MAX_PERSONA_CACHE_ENTRIES) {
+    const oldest = personaCheckedCache.keys().next().value;
+    if (oldest !== undefined) personaCheckedCache.delete(oldest);
+  }
+  personaCheckedCache.set(resolvedPath, entry);
+}
+
+/**
+ * 判断 childPath 是否位于 parentDir 目录之内（跨平台，Windows 下忽略盘符与路径大小写差异）
+ */
+export function isPathInsideDir(childPath, parentDir) {
+  if (!childPath || !parentDir) return false;
+  let resolvedChild = path.resolve(childPath);
+  let resolvedParent = path.resolve(parentDir);
+  if (process.platform === "win32") {
+    resolvedChild = resolvedChild.toLowerCase();
+    resolvedParent = resolvedParent.toLowerCase();
+  }
+  const rel = path.relative(resolvedParent, resolvedChild);
+  if (!rel) return true;
+  if (
+    rel === ".." ||
+    rel.startsWith(`..${path.sep}`) ||
+    rel.startsWith("../") ||
+    path.isAbsolute(rel)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * 解析统一同步数据目录环境变量 PREDICTOR_DATA_DIR（用于办公室/宿舍双机统一同步画像、偏好与自学习记忆）
  */
@@ -122,41 +159,105 @@ export function ensurePersonaFile(
 ) {
   if (!targetPath) return templatePath;
 
-  const fallback =
-    templatePath && fs.existsSync(templatePath)
-      ? templatePath
-      : DEFAULT_TEMPLATE_PERSONA_PATH;
+  const resolvedTarget = path.resolve(targetPath);
+  const resolvedTemplateArg = path.resolve(
+    templatePath || DEFAULT_TEMPLATE_PERSONA_PATH
+  );
 
-  if (fs.existsSync(targetPath)) {
+  let targetStat = null;
+  try {
+    targetStat = fs.statSync(resolvedTarget);
+  } catch {
+    personaCheckedCache.delete(resolvedTarget);
+    targetStat = null;
+  }
+
+  if (targetStat) {
+    const cached = personaCheckedCache.get(resolvedTarget);
+    if (
+      cached &&
+      cached.mtimeMs === targetStat.mtimeMs &&
+      cached.ctimeMs === targetStat.ctimeMs &&
+      cached.size === targetStat.size &&
+      cached.ino === targetStat.ino &&
+      cached.templatePath === resolvedTemplateArg
+    ) {
+      return targetPath;
+    }
+
+    const fallback =
+      templatePath && fs.existsSync(templatePath)
+        ? templatePath
+        : DEFAULT_TEMPLATE_PERSONA_PATH;
+    const resolvedFallback = fallback ? path.resolve(fallback) : "";
+
     if (
       fallback &&
       fs.existsSync(fallback) &&
-      path.resolve(targetPath) !== path.resolve(fallback)
+      resolvedTarget !== resolvedFallback
     ) {
       try {
-        const existing = fs.readFileSync(targetPath, "utf8");
+        const existing = fs.readFileSync(resolvedTarget, "utf8");
         if (
           isUntouchedLegacyV020Persona(existing) ||
           isUntouchedLegacyV030Persona(existing) ||
           isUntouchedLegacyV041Persona(existing)
         ) {
-          fs.copyFileSync(fallback, targetPath);
+          fs.copyFileSync(fallback, resolvedTarget);
+          const upgradedStat = fs.statSync(resolvedTarget);
+          setPersonaCheckedCache(resolvedTarget, {
+            mtimeMs: upgradedStat.mtimeMs,
+            ctimeMs: upgradedStat.ctimeMs,
+            size: upgradedStat.size,
+            ino: upgradedStat.ino,
+            templatePath: resolvedTemplateArg,
+          });
+        } else {
+          setPersonaCheckedCache(resolvedTarget, {
+            mtimeMs: targetStat.mtimeMs,
+            ctimeMs: targetStat.ctimeMs,
+            size: targetStat.size,
+            ino: targetStat.ino,
+            templatePath: resolvedTemplateArg,
+          });
         }
       } catch {
+        personaCheckedCache.delete(resolvedTarget);
         // 读取或升级失败时保持现有文件不动
       }
+    } else {
+      setPersonaCheckedCache(resolvedTarget, {
+        mtimeMs: targetStat.mtimeMs,
+        ctimeMs: targetStat.ctimeMs,
+        size: targetStat.size,
+        ino: targetStat.ino,
+        templatePath: resolvedTemplateArg,
+      });
     }
     return targetPath;
   }
 
+  const fallback =
+    templatePath && fs.existsSync(templatePath)
+      ? templatePath
+      : DEFAULT_TEMPLATE_PERSONA_PATH;
+
   if (
     fallback &&
     fs.existsSync(fallback) &&
-    path.resolve(targetPath) !== path.resolve(fallback)
+    resolvedTarget !== path.resolve(fallback)
   ) {
     try {
-      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-      fs.copyFileSync(fallback, targetPath);
+      fs.mkdirSync(path.dirname(resolvedTarget), { recursive: true });
+      fs.copyFileSync(fallback, resolvedTarget);
+      const copiedStat = fs.statSync(resolvedTarget);
+      setPersonaCheckedCache(resolvedTarget, {
+        mtimeMs: copiedStat.mtimeMs,
+        ctimeMs: copiedStat.ctimeMs,
+        size: copiedStat.size,
+        ino: copiedStat.ino,
+        templatePath: resolvedTemplateArg,
+      });
       return targetPath;
     } catch {
       return fallback;

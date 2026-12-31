@@ -4,13 +4,13 @@
 [![Release](https://img.shields.io/github/v/release/MAHONGHAO1/antigravity-next-prompt-predictor)](https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
-A right-sidebar **MCP App** (`aux_pane`) for Google Antigravity (`v0.6.0`). As soon as the assistant finishes a turn, it predicts 3–4 likely follow-ups in your voice—pick one, tweak a draft, or send in one click instead of re-typing routine replies. ([变更记录 / Changelog](CHANGELOG.md))
+A right-sidebar **MCP App** (`aux_pane`) for Google Antigravity (`v0.6.1`). As soon as the assistant finishes a turn, it predicts 3–4 likely follow-ups in your voice—pick one, tweak a draft, or send in one click instead of re-typing routine replies. ([变更记录 / Changelog](CHANGELOG.md))
 
-Google Antigravity 右侧边栏下一句预测插件（`v0.6.0`）：AI 每说完一轮自动预测 3～4 条顺手接话，支持短词扩写、长口语润色、卡片一键直发与 6 键常用语键盘。
+Google Antigravity 右侧边栏下一句预测插件（`v0.6.1`）：AI 每说完一轮自动预测 3～4 条顺手接话，支持短词扩写、长口语润色、卡片一键直发与 6 键常用语键盘。
 
 ---
 
-## Concurrent Dual-Track Speed (v0.6.0) / 并发双轨实测
+## Concurrent Dual-Track Speed (v0.6.1) / 并发双轨实测
 
 Automatic turn predictions run two requests in parallel by default (`⚡ 极速双轨`, saved in `ui_prefs.json`):
 
@@ -99,21 +99,21 @@ export PREDICTOR_DATA_DIR="$HOME/Sync/next-prompt-predictor"
 
 ### Option 1: Prebuilt GitHub Release (Recommended, Zero Build / 推荐：免编译包)
 
-`next-prompt-predictor-v0.6.0.zip` ships self-contained `bin/server.cjs` and `dist/app.html` with zero `node_modules` required — no `git clone`, `npm install`, or build step needed.
+`next-prompt-predictor-v0.6.1.zip` ships self-contained `bin/server.cjs` and `dist/app.html` with zero `node_modules` required — no `git clone`, `npm install`, or build step needed.
 
 **Windows PowerShell:**
 ```powershell
-$zip = "$env:TEMP\next-prompt-predictor-v0.6.0.zip"
-Invoke-WebRequest "https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/releases/download/v0.6.0/next-prompt-predictor-v0.6.0.zip" -OutFile $zip
+$zip = "$env:TEMP\next-prompt-predictor-v0.6.1.zip"
+Invoke-WebRequest "https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/releases/download/v0.6.1/next-prompt-predictor-v0.6.1.zip" -OutFile $zip
 New-Item -ItemType Directory -Force "$env:USERPROFILE\.gemini\config\plugins" | Out-Null
 Expand-Archive $zip "$env:USERPROFILE\.gemini\config\plugins" -Force
 ```
 
 **macOS / Linux:**
 ```bash
-curl -fL https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/releases/download/v0.6.0/next-prompt-predictor-v0.6.0.zip -o /tmp/next-prompt-predictor-v0.6.0.zip
+curl -fL https://github.com/MAHONGHAO1/antigravity-next-prompt-predictor/releases/download/v0.6.1/next-prompt-predictor-v0.6.1.zip -o /tmp/next-prompt-predictor-v0.6.1.zip
 mkdir -p ~/.gemini/config/plugins
-unzip -oq /tmp/next-prompt-predictor-v0.6.0.zip -d ~/.gemini/config/plugins
+unzip -oq /tmp/next-prompt-predictor-v0.6.1.zip -d ~/.gemini/config/plugins
 ```
 
 Restart Antigravity (or refresh MCP servers), open any conversation, click **`+`** in the right auxiliary pane, and pick **「下一句预测」**.

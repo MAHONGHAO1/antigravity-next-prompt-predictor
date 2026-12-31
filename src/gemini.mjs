@@ -131,7 +131,7 @@ export const MODEL_OPTIONS = [
 const THINKING_BUDGETS = {
   minimal: { maxOutputTokens: 1024, primaryMs: 5_000, finalMs: 9_000 },
   low: { maxOutputTokens: 2048, primaryMs: 8_500, finalMs: 14_000 },
-  medium: { maxOutputTokens: 4096, primaryMs: 12_000, finalMs: 18_000 },
+  medium: { maxOutputTokens: 4096, primaryMs: 15_000, finalMs: 18_000 },
   high: { maxOutputTokens: 8192, primaryMs: 19_000, finalMs: 28_000 },
 };
 
@@ -181,8 +181,9 @@ const VALID_LENGTH_MODE_IDS = new Set(LENGTH_MODE_OPTIONS.map((m) => m.id));
 const predictionCache = new Map();
 const MAX_CACHE_ENTRIES = 32;
 
-// 每个会话上一次预测快照，用于被动检测用户在主对话框真实发出的下一句并沉淀到私有记忆
+// 每个会话上一次预测快照，用于被动检测用户在主对话框真实发出的下一句并沉淀到私有记忆（上限 32 会话）
 const lastPredictionByConv = new Map();
+const MAX_LAST_PREDICTION_CONVS = 32;
 
 let cachedUserApiKey = { checkedAt: 0, key: "" };
 let cachedWinProxy = { checkedAt: 0, proxyUrl: null };
@@ -983,7 +984,7 @@ function buildLengthDirective(lengthMode) {
     return (
       `【长度与版式：深度专业模式】\n` +
       `- 全部 4 条均为资深 Owner / 架构师级高信息密度专业指令。\n` +
-      `- 中文 **60～165 字**（硬上限 185 字）；英文 **32～95 词**（硬上限 110 词）。\n` +
+      `- 中文 **60～160 字**（硬上限 180 字）；英文 **32～95 词**（硬上限 110 词）。\n` +
       `- 当同时涵盖 2～3 个要点（背景判断 + 约束边界 + 对标/验收标准）时，主动用清晰的 2～3 行编号短分点（1. / 2. / 3.），不要使用加粗或 Markdown 标题。`
     );
   }
@@ -1574,9 +1575,11 @@ export async function predictNextSentences({
   };
 
   if (!trimmedDraft && cleanConvId) {
-    if (predictionCache.size >= MAX_CACHE_ENTRIES) {
+    if (predictionCache.has(cacheKey)) {
+      predictionCache.delete(cacheKey);
+    } else if (predictionCache.size >= MAX_CACHE_ENTRIES) {
       const oldestKey = predictionCache.keys().next().value;
-      if (oldestKey) predictionCache.delete(oldestKey);
+      if (oldestKey !== undefined) predictionCache.delete(oldestKey);
     }
     predictionCache.set(cacheKey, result);
     if (typeof anchorStep === "number") {
@@ -1587,6 +1590,14 @@ export async function predictNextSentences({
         !existingPrev ||
         existingPrev.basedOnStepIndex !== anchorStep
       ) {
+        if (lastPredictionByConv.has(cleanConvId)) {
+          lastPredictionByConv.delete(cleanConvId);
+        } else if (lastPredictionByConv.size >= MAX_LAST_PREDICTION_CONVS) {
+          const oldestConvKey = lastPredictionByConv.keys().next().value;
+          if (oldestConvKey !== undefined) {
+            lastPredictionByConv.delete(oldestConvKey);
+          }
+        }
         lastPredictionByConv.set(cleanConvId, {
           basedOnStepIndex: anchorStep,
           aiClosingHook,

@@ -367,6 +367,14 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
   const DEEP_34_TOP1 = "按这个最小方案改，跑完贴输出。";
   const FAST_36_TOP1 = "极速初稿36：直接跑回归测试并贴日志。";
   const DEEP_36_TOP1 = "深度版36：按最小改动补齐边界单测，贴出完整通过日志再提交。";
+  const FAST_38_TOP1 = "极速初稿38：待主对话切入运行态后应取消慢轨。";
+  const DEEP_38_STALE_TOP1 = "STALE_DEEP_38_MUST_NOT_OVERWRITE_OR_BANNER";
+  const FAST_40_TOP1 = "极速初稿40：锁卡弹横幅后应随运行态立即收起。";
+  const DEEP_40_STALE_TOP1 = "STALE_DEEP_40_BANNER_MUST_DISMISS";
+
+  let forcedRunningForMainReady = false;
+  let extraDeepDelayMs = 0;
+  const deepCompletedSteps = [];
 
   const initState = await buildFixturePollState(brainDir);
   initState.memoryStats = getMockMemoryStats();
@@ -397,6 +405,27 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
               selectedConversationId: args?.selectedConversationId || "",
               followLatest: args?.followLatest !== false,
             });
+            if (forcedRunningForMainReady) {
+              state.conversations = state.conversations.map((c) =>
+                c.id === FIXTURE_IDS.mainReady
+                  ? {
+                      ...c,
+                      turnStatus: "running",
+                      runState: "RUN_STATE_RUNNING",
+                      latestReadyPlannerStepIndex: null,
+                      latestStepIndex: Math.max((c.latestStepIndex ?? 38) + 1, 39),
+                    }
+                  : c
+              );
+              if (state.activeConversationId === FIXTURE_IDS.mainReady) {
+                const patched = state.conversations.find(
+                  (c) => c.id === FIXTURE_IDS.mainReady
+                );
+                state.turnStatus = "running";
+                state.latestReadyPlannerStepIndex = null;
+                state.latestStepIndex = patched?.latestStepIndex ?? 39;
+              }
+            }
             state.model = mockPrefs.model;
             state.thinkingLevel = mockPrefs.thinkingLevel;
             state.lengthMode = mockPrefs.lengthMode;
@@ -493,14 +522,32 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
             if (track === "fast") {
               await wait(30);
             } else if (track === "deep") {
-              await wait(260);
+              await wait(260 + extraDeepDelayMs);
             } else if (reqModel === "gemini-4-carbon") {
               await wait(380);
             }
 
             const modelMeta =
               MODEL_OPTIONS.find((m) => m.id === reqModel) || { shortLabel: reqModel };
-            const isStep36 = stepAnchor >= 36;
+            const fastTopText =
+              stepAnchor >= 40
+                ? FAST_40_TOP1
+                : stepAnchor >= 38
+                  ? FAST_38_TOP1
+                  : stepAnchor >= 36
+                    ? FAST_36_TOP1
+                    : FAST_34_TOP1;
+            const deepTopText =
+              stepAnchor >= 40
+                ? DEEP_40_STALE_TOP1
+                : stepAnchor >= 38
+                  ? DEEP_38_STALE_TOP1
+                  : stepAnchor >= 36
+                    ? DEEP_36_TOP1
+                    : DEEP_34_TOP1;
+            if (track === "deep") {
+              deepCompletedSteps.push(stepAnchor);
+            }
             result = {
               content: [{ type: "text", text: "predicted" }],
               structuredContent: {
@@ -526,7 +573,7 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
                   track === "fast"
                     ? 30
                     : track === "deep"
-                      ? 260
+                      ? 260 + extraDeepDelayMs
                       : reqModel === "gemini-4-carbon"
                         ? 380
                         : 120,
@@ -552,14 +599,14 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
                     ]
                   : track === "fast"
                     ? [
-                        { kind: "rank_1", label: "★ 极速首推", text: isStep36 ? FAST_36_TOP1 : FAST_34_TOP1 },
+                        { kind: "rank_1", label: "★ 极速首推", text: fastTopText },
                         { kind: "rank_2", label: "追问边界", text: "极速初稿：断网或异常时会怎么表现？" },
                         { kind: "rank_3", label: "收束范围", text: "极速初稿：先只改这一个模块。" },
                         { kind: "rank_4", label: "核对清单", text: "极速初稿：跑完贴一下 diff 清单。" },
                       ]
                     : track === "deep"
                       ? [
-                          { kind: "rank_1", label: "★ 直接拍板", text: isStep36 ? DEEP_36_TOP1 : DEEP_34_TOP1 },
+                          { kind: "rank_1", label: "★ 直接拍板", text: deepTopText },
                           { kind: "rank_2", label: "追问边界", text: "这处断网或没权限时会怎样？" },
                           { kind: "rank_3", label: "收束范围", text: "先别动无关文件，只改这一个模块。" },
                           { kind: "rank_4", label: "核对清单", text: "测完把改动清单贴一下直接 commit。" },
@@ -1203,6 +1250,113 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
     assert.equal(polishDone, true);
     const activeAfterPolish = await evalIframe(`document.querySelectorAll(".card.active").length`);
     assert.equal(activeAfterPolish, 0, "保留用户草稿时第 1 张卡不得假高亮");
+
+    // P1-2 + P2-1 E2E：验证选择器切换均传 forceRefresh: false 复用缓存；且在专业润色草稿卡片展示时切 #length-select 与 #chk-dual-track 后跨 >2700ms 真实 pollOnce 周期绝不被自动双轨冲掉
+    const selectorPredictCalls = await evalHost(
+      `window.__e2e.toolCalls.filter(c => c.name === 'app_predict_next' && c.args?.track === 'default' && !c.args?.draftHint)`
+    );
+    assert.ok(
+      selectorPredictCalls.length >= 3,
+      `应记录至少 3 次选择器切换触发的预测调用: ${selectorPredictCalls.length}`
+    );
+    assert.ok(
+      selectorPredictCalls.every((c) => c.args?.forceRefresh === false),
+      `所有模型/思考/详略选择器切换必须传 forceRefresh: false 以复用服务端缓存: ${JSON.stringify(selectorPredictCalls.map((c) => c.args))}`
+    );
+
+    await evalIframe(`(() => {
+      const ls = document.getElementById("length-select");
+      ls.value = "concise";
+      ls.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    let concisePolishCall = null;
+    for (let i = 0; i < 30; i++) {
+      concisePolishCall = await evalHost(
+        `window.__e2e.toolCalls.find(c => c.name === 'app_predict_next' && c.args?.lengthMode === 'concise' && c.args?.draftMode === 'polish') || null`
+      );
+      if (concisePolishCall) break;
+      await wait(80);
+    }
+    assert.ok(concisePolishCall, "润色状态下切 #length-select 应以新详略档位重新润色草稿");
+    assert.equal(
+      concisePolishCall.args?.forceRefresh,
+      false,
+      "切 #length-select 必须传 forceRefresh: false"
+    );
+    let concisePolishApplied = false;
+    for (let i = 0; i < 30; i++) {
+      concisePolishApplied = await evalIframe(`(() => {
+        const st = document.getElementById("status-text");
+        const tag = document.querySelectorAll(".card-tag")[0]?.textContent || "";
+        return Boolean(st?.title?.includes("len:concise") && tag.includes("精炼直发"));
+      })()`);
+      if (concisePolishApplied) break;
+      await wait(80);
+    }
+    assert.equal(concisePolishApplied, true, "切 #length-select 后应完成 concise 档位专业润色渲染");
+
+    // 展开记忆抽屉把 #chk-dual-track 切回开启，验证 ~2.8s 提示且同步 readyKey 后跨越真实 2.5s pollOnce 不冲掉润色卡片
+    await evalIframe(`document.getElementById("memory-badge").click();`);
+    await evalIframe(`(() => {
+      const chk = document.getElementById("chk-dual-track");
+      chk.checked = true;
+      chk.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    let dualTrackReenableCall = null;
+    for (let i = 0; i < 30; i++) {
+      dualTrackReenableCall = await evalHost(
+        `window.__e2e.toolCalls.find(c => c.name === 'app_save_prefs' && c.args?.dualTrack === true) || null`
+      );
+      if (dualTrackReenableCall) break;
+      await wait(60);
+    }
+    assert.ok(dualTrackReenableCall, "重新勾选 #chk-dual-track 必须调用 app_save_prefs({ dualTrack: true })");
+    let dualToastText = "";
+    for (let i = 0; i < 30; i++) {
+      dualToastText = await evalIframe(`document.getElementById("toast-msg")?.textContent || ""`);
+      if (dualToastText.includes("~2.8s先出")) break;
+      await wait(60);
+    }
+    assert.ok(
+      dualToastText.includes("~2.8s先出"),
+      `开启双轨 toast 应显示统一耗时文案 ~2.8s先出，实际: ${dualToastText}`
+    );
+    await evalIframe(`document.getElementById("btn-close-memory").click();`);
+
+    const p12BeforePolls = await evalHost(
+      `window.__e2e.toolCalls.filter(c => c.name === 'app_poll_state').length`
+    );
+    const p12BeforePredicts = await evalHost(
+      `window.__e2e.toolCalls.filter(c => c.name === 'app_predict_next').length`
+    );
+    const p12PolishedTopText = await evalIframe(
+      `document.querySelectorAll(".card-text")[0]?.textContent || ""`
+    );
+    await wait(2800);
+    const p12AfterPolls = await evalHost(
+      `window.__e2e.toolCalls.filter(c => c.name === 'app_poll_state').length`
+    );
+    const p12AfterPredicts = await evalHost(
+      `window.__e2e.toolCalls.filter(c => c.name === 'app_predict_next').length`
+    );
+    assert.ok(
+      p12AfterPolls > p12BeforePolls,
+      `等待 2800ms 应至少触发一次真实 pollOnce (before=${p12BeforePolls}, after=${p12AfterPolls})`
+    );
+    assert.equal(
+      p12AfterPredicts,
+      p12BeforePredicts,
+      "润色草稿展示期间切 #length-select 与 #chk-dual-track 后，pollOnce 绝不得触发自动双轨预测冲掉卡片"
+    );
+    const p12AfterSnap = await evalIframe(`({
+      firstTag: document.querySelectorAll(".card-tag")[0]?.textContent || "",
+      firstText: document.querySelectorAll(".card-text")[0]?.textContent || "",
+      statusText: document.getElementById("status-text")?.textContent || "",
+    })`);
+    assert.ok(p12AfterSnap.firstTag.includes("精炼直发"), "跨 pollOnce 周期后应保持润色卡片标签");
+    assert.equal(p12AfterSnap.firstText, p12PolishedTopText, "跨 pollOnce 周期后润色卡片正文不得被覆写");
+    assert.ok(p12AfterSnap.statusText.includes("专业润色"), "跨 pollOnce 周期后状态栏应保持专业润色");
+
     const firstTabIdx = await evalIframe(`(() => {
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
       return [...document.querySelectorAll(".card")].findIndex((c) => c.classList.contains("active"));
@@ -1241,6 +1395,55 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
     }
     assert.ok(fbCall, "卡片直发后应静默上报 exact_hit 记忆反馈");
 
+    // P1-1 E2E：QWERTY 键盘 Alt+Shift+1 发出 key:"!", code:"Digit1" 时直接发送第 1 张候选卡并上报 exact_hit
+    const altShiftTargetText = await evalIframe(
+      `document.querySelectorAll(".card-text")[0]?.textContent || ""`
+    );
+    assert.ok(altShiftTargetText.length > 0, "第 1 张候选卡内容不能为空");
+    const beforeAltShiftSentCount = (await evalHost("window.__e2e.sentMessages")).length;
+    const beforeAltShiftExactFbCount = await evalHost(
+      `window.__e2e.toolCalls.filter(c => c.name === 'app_record_feedback' && c.args?.outcome === 'exact_hit').length`
+    );
+    const altShiftNotCanceled = await evalIframe(`document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "!",
+        code: "Digit1",
+        altKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      })
+    )`);
+    assert.equal(altShiftNotCanceled, false, "Alt+Shift+1 (key='!', code='Digit1') 应被拦截处理");
+    for (let i = 0; i < 30; i++) {
+      sentMsgs = await evalHost("window.__e2e.sentMessages");
+      if (sentMsgs.length > beforeAltShiftSentCount) break;
+      await wait(80);
+    }
+    assert.equal(
+      sentMsgs.length,
+      beforeAltShiftSentCount + 1,
+      "Alt+Shift+1 必须通过 app.sendMessage 直接发送候选 #1"
+    );
+    assert.equal(
+      sentMsgs[sentMsgs.length - 1]?.content?.[0]?.text,
+      altShiftTargetText,
+      "Alt+Shift+1 发送内容必须精准匹配候选 #1"
+    );
+    let altShiftExactFb = null;
+    for (let i = 0; i < 30; i++) {
+      const exactFbs = await evalHost(
+        `window.__e2e.toolCalls.filter(c => c.name === 'app_record_feedback' && c.args?.outcome === 'exact_hit')`
+      );
+      if (exactFbs.length > beforeAltShiftExactFbCount) {
+        altShiftExactFb = exactFbs[exactFbs.length - 1];
+        break;
+      }
+      await wait(80);
+    }
+    assert.ok(altShiftExactFb, "Alt+Shift+1 直发后必须上报 exact_hit 反馈");
+    assert.equal(altShiftExactFb.args?.userReply, altShiftTargetText);
+
     // 内联自定义常用语验证
     await evalIframe(`(() => {
       document.getElementById("btn-edit-keypad").click();
@@ -1276,6 +1479,192 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
     }
     assert.equal(sentMsgs.length, beforeCtrlEnterCount + 1);
     assert.equal(sentMsgs[sentMsgs.length - 1]?.content?.[0]?.text, "CtrlEnter直发");
+
+    // P1-3 E2E (A)：双轨 deep 飞行中主对话收到新消息变为 turnStatus="running" (latestReadyPlannerStepIndex=null) -> 立即取消飞行中的 deep，延迟到达后绝不覆写卡片或弹横幅
+    extraDeepDelayMs = 600;
+    fs.appendFileSync(
+      mainTranscriptPath,
+      `\n${JSON.stringify({
+        step_index: 37,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date(Date.parse("2026-12-25T08:51:00Z")).toISOString(),
+        content: "<USER_REQUEST>\n第9轮用户提问：测试运行态取消在飞慢轨\n</USER_REQUEST>",
+      })}\n${JSON.stringify({
+        step_index: 38,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: new Date(Date.parse("2026-12-25T08:51:05Z")).toISOString(),
+        content: "第9轮AI最终结论回复：准备好验证在飞慢轨取消。",
+      })}`,
+      "utf8"
+    );
+
+    const fast38Snap = await evalIframe(`new Promise((resolve, reject) => {
+      const area = document.getElementById("candidates-area");
+      const check = () => {
+        const topText = document.querySelectorAll(".card-text")[0]?.textContent || "";
+        if (topText === ${JSON.stringify(FAST_38_TOP1)}) {
+          return {
+            topText,
+            statusText: document.getElementById("status-text")?.textContent || "",
+          };
+        }
+        return null;
+      };
+      const immediate = check();
+      if (immediate) return resolve(immediate);
+      const timer = setTimeout(() => {
+        observer.disconnect();
+        clearInterval(kick);
+        reject(new Error("等待 step #38 极速初稿超时"));
+      }, 4500);
+      const observer = new MutationObserver(() => {
+        const hit = check();
+        if (hit) {
+          clearTimeout(timer);
+          clearInterval(kick);
+          observer.disconnect();
+          resolve(hit);
+        }
+      });
+      observer.observe(area, { childList: true, subtree: true, characterData: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      const kick = setInterval(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, 150);
+    })`);
+    assert.equal(fast38Snap.topText, FAST_38_TOP1);
+    assert.ok(fast38Snap.statusText.includes("极速初稿"));
+
+    // 趁 deep 轨仍在延迟飞行中，模拟用户在主聊天框发新消息使 app_poll_state 返回 running + readyStep=null
+    forcedRunningForMainReady = true;
+    let enteredRunningA = false;
+    for (let i = 0; i < 30; i++) {
+      await evalIframe(`document.dispatchEvent(new Event("visibilitychange"));`);
+      const st = await evalIframe(`document.getElementById("status-text")?.textContent || ""`);
+      if (st.includes("主对话执行中")) {
+        enteredRunningA = true;
+        break;
+      }
+      await wait(80);
+    }
+    assert.equal(enteredRunningA, true, "轮询返回 turnStatus=running 后状态栏应切为主对话执行中");
+
+    // 等待延迟的 deep 请求真正响应完成并投递回浏览器，再校验旧结果被彻底丢弃
+    for (let i = 0; i < 40; i++) {
+      if (deepCompletedSteps.includes(38)) break;
+      await wait(80);
+    }
+    assert.equal(deepCompletedSteps.includes(38), true, "step #38 延迟 deep 请求应已完成响应");
+    await wait(200);
+    const afterStaleDeep38 = await evalIframe(`({
+      bannerVisible: document.getElementById("upgrade-banner")?.classList.contains("visible") || false,
+      topText: document.querySelectorAll(".card-text")[0]?.textContent || "",
+      statusText: document.getElementById("status-text")?.textContent || "",
+    })`);
+    assert.equal(afterStaleDeep38.bannerVisible, false, "主对话进入 running 后迟到 deep 绝不得弹出 #upgrade-banner");
+    assert.equal(afterStaleDeep38.topText, FAST_38_TOP1, "主对话进入 running 后迟到 deep 绝不得覆写卡片");
+    assert.ok(afterStaleDeep38.statusText.includes("主对话执行中"));
+    assert.ok(!afterStaleDeep38.statusText.includes("极速初稿"));
+
+    // P1-3 E2E (B)：#upgrade-banner 已展示时主对话变为 turnStatus="running" -> 必须立刻收起横幅且不覆写卡片
+    forcedRunningForMainReady = false;
+    extraDeepDelayMs = 0;
+    fs.appendFileSync(
+      mainTranscriptPath,
+      `\n${JSON.stringify({
+        step_index: 39,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date(Date.parse("2026-12-25T08:52:00Z")).toISOString(),
+        content: "<USER_REQUEST>\n第10轮用户提问：测试运行态收起已展示升级横幅\n</USER_REQUEST>",
+      })}\n${JSON.stringify({
+        step_index: 40,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: new Date(Date.parse("2026-12-25T08:52:05Z")).toISOString(),
+        content: "第10轮AI最终结论回复：请验证升级横幅在主对话运行后自动收起。",
+      })}`,
+      "utf8"
+    );
+
+    const fast40Locked = await evalIframe(`new Promise((resolve, reject) => {
+      const area = document.getElementById("candidates-area");
+      const check = () => {
+        const topText = document.querySelectorAll(".card-text")[0]?.textContent || "";
+        if (topText === ${JSON.stringify(FAST_40_TOP1)}) {
+          area.dispatchEvent(new PointerEvent("pointerenter", { bubbles: false }));
+          return { topText };
+        }
+        return null;
+      };
+      const immediate = check();
+      if (immediate) return resolve(immediate);
+      const timer = setTimeout(() => {
+        observer.disconnect();
+        clearInterval(kick);
+        reject(new Error("等待 step #40 极速初稿超时"));
+      }, 4500);
+      const observer = new MutationObserver(() => {
+        const hit = check();
+        if (hit) {
+          clearTimeout(timer);
+          clearInterval(kick);
+          observer.disconnect();
+          resolve(hit);
+        }
+      });
+      observer.observe(area, { childList: true, subtree: true, characterData: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      const kick = setInterval(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, 150);
+    })`);
+    assert.equal(fast40Locked.topText, FAST_40_TOP1);
+
+    let banner40Shown = false;
+    for (let i = 0; i < 40; i++) {
+      banner40Shown = await evalIframe(
+        `document.getElementById("upgrade-banner")?.classList.contains("visible") || false`
+      );
+      if (banner40Shown) break;
+      await wait(60);
+    }
+    assert.equal(banner40Shown, true, "锁卡状态下 step #40 慢轨就绪应展示 #upgrade-banner");
+
+    forcedRunningForMainReady = true;
+    let banner40DismissedSnap = null;
+    for (let i = 0; i < 30; i++) {
+      await evalIframe(`document.dispatchEvent(new Event("visibilitychange"));`);
+      banner40DismissedSnap = await evalIframe(`({
+        bannerVisible: document.getElementById("upgrade-banner")?.classList.contains("visible") || false,
+        topText: document.querySelectorAll(".card-text")[0]?.textContent || "",
+        statusText: document.getElementById("status-text")?.textContent || "",
+      })`);
+      if (
+        !banner40DismissedSnap.bannerVisible &&
+        banner40DismissedSnap.statusText.includes("主对话执行中")
+      ) {
+        break;
+      }
+      await wait(80);
+    }
+    assert.equal(
+      banner40DismissedSnap.bannerVisible,
+      false,
+      "主对话进入 turnStatus=running 后已显示的 #upgrade-banner 必须立即收起"
+    );
+    assert.equal(
+      banner40DismissedSnap.topText,
+      FAST_40_TOP1,
+      "收起横幅后不得用过期深度结果覆写卡片"
+    );
+    forcedRunningForMainReady = false;
 
     // 切换预览到另一会话 -> 禁用直发 + 常用语单击安全退化（绝不误发）
     await evalIframe(`(() => {
@@ -1330,7 +1719,7 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
 
     assert.equal(exceptions.length, 0, exceptions.join("\n"));
     console.log(
-      `[browser-e2e] 通过（v0.6.0 离线夹具）: ${path.basename(browserPath)} | 0 异常 | 真双轨静默升级+交互锁横幅 | 记忆抽屉钉选/删除/双轨开关 | 4卡零重建+⚡直发+润色+竞态抢占 | 防串台安全回退正常`
+      `[browser-e2e] 通过（v0.6.1 离线夹具）: ${path.basename(browserPath)} | 0 异常 | 真双轨静默升级+交互锁横幅 | Alt+Shift+1 QWERTY直发 | 润色跨轮询防覆写+缓存复用 | 运行态取消慢轨与收起横幅 | 防串台安全回退正常`
     );
   } finally {
     iframeCdp?.close();

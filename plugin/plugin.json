@@ -1,8 +1,8 @@
 {
   "name": "next-prompt-predictor",
   "displayName": "下一句预测侧边栏",
-  "version": "0.6.0",
-  "description": "Antigravity 右侧边栏下一句预测面板（MCP App）：并发极速双轨预测（Flash-Lite 3.5 约 1.5s 先出初稿 + 强模型后台深思，交互锁防误触）、零延迟多领域路由与只读 Git 态势、可视化私有记忆抽屉（📌 黄金样本钉选 + 中英同义混合召回），支持三档弹性字数、短词扩写与长口语专业润色、卡片一键直发及 6 键常用语键盘。",
+  "version": "0.6.1",
+  "description": "Antigravity 右侧边栏下一句预测插件（MCP App）：AI 每说完一轮自动生成 3～4 条贴合你口吻的下一句。支持极速双轨（Flash-Lite 3.5 约 2.8s 先出初稿，强模型后台补全深度版，交互锁防误触）、本地领域识别与只读 Git 摘要、本机记忆抽屉（钉选黄金样本与删除噪音）、三档字数、短词扩写与长口语润色、卡片一键直发及 6 键常用语键盘。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "打开下一句预测侧边栏",
