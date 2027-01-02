@@ -70,6 +70,7 @@ import {
   togglePinStyleMemory,
   truncateTailHeavy,
 } from "../src/core.mjs";
+import { unwrapTranscriptArgValue } from "../src/transcript.mjs";
 import { FIXTURE_IDS, createFixtureBrainDir } from "./helpers.mjs";
 
 test("1. 隐私裁剪、中间等待废话替换、首轮目标与风格样本、尾重截断、逆向尾读与脱敏", () => {
@@ -3814,14 +3815,52 @@ test("4f. v0.7.1 transcript.mjs 尾端波次报错、纯文档与对话级 scrat
       true,
       "二次 JSON 编码的多行 PowerShell uv run --locked --extra all pytest 必须识别为已验证"
     );
+    assert.equal(
+      unwrapTranscriptArgValue(JSON.stringify("C:\\demo\\src\\v3_writer.py")),
+      "C:\\demo\\src\\v3_writer.py",
+      "二次 JSON 编码 Windows 路径解包不得残留双反斜杠或外层引号"
+    );
     assert.ok(
       jsonEncodedPySig.verifiableEditedFiles.includes("src/v3_writer.py"),
       "二次 JSON 编码 Windows Path 解包后应提取 src/v3_writer.py"
     );
+    if (process.platform === "win32") {
+      assert.equal(
+        jsonEncodedPySig._editedRawPathsForUiOnly[0],
+        "C:\\demo\\src\\v3_writer.py",
+        "解包后的原始 Windows 绝对路径不得残留双反斜杠或外层引号"
+      );
+    }
+    const nativeEncodedPyPath = path.join(workDir, "src", "v3_writer.py");
+    const nativeEncodedPySig = extractLatestTurnExecutionSignals([
+      recoveredSteps[0],
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "修改原生绝对路径并跑验证",
+        tool_calls: [
+          {
+            name: "edit_file",
+            args: {
+              Path: JSON.stringify(nativeEncodedPyPath),
+            },
+          },
+          {
+            name: "run_command",
+            args: {
+              CommandLine: JSON.stringify("uv run --locked --extra all pytest -q"),
+            },
+          },
+        ],
+      },
+      { step_index: 2, source: "SYSTEM", type: "GENERIC", status: "DONE", content: "passed" },
+    ]);
     assert.equal(
-      jsonEncodedPySig._editedRawPathsForUiOnly[0],
-      "C:\\demo\\src\\v3_writer.py",
-      "解包后的原始 Windows 绝对路径不得残留双反斜杠或外层引号"
+      nativeEncodedPySig._editedRawPathsForUiOnly[0],
+      nativeEncodedPyPath,
+      "跨平台二次 JSON 编码原生绝对路径解包后应无损进入 _editedRawPathsForUiOnly"
     );
     const jsonEncodedPyRadar = buildLocalOpenLoopRadar({
       executionSignals: jsonEncodedPySig,
