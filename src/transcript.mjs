@@ -527,8 +527,88 @@ function sanitizeSafeRelativePath(rawPath) {
 
 const EDIT_TOOL_RE = /edit|write|replace|patch|multi_edit/i;
 const EXEC_TOOL_RE = /run_command|shell|terminal|exec|powershell/i;
-const VERIFY_COMMAND_RE =
-  /(?:^|[;&|({\r\n])\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:npx(?:\.cmd|\.exe)?\s+|&\s+)?)?(?:(?:npm|pnpm|yarn)(?:\.cmd|\.exe)?\s+(?:run\s+)?(?:test|build|lint|check|typecheck)\b|node(?:\.exe)?\s+--(?:test|check)\b|python(?:3)?(?:\.exe)?\s+-m\s+(?:pytest|unittest|mypy)\b|dotnet(?:\.exe)?\s+test\b|cargo(?:\.exe)?\s+(?:test|check|build)\b|go(?:\.exe)?\s+test\b|(?:pytest|vitest|jest|mocha|tsc|eslint|ruff|mypy|ctest)(?:\.cmd|\.exe)?(?:\s|$))/i;
+
+const EXE_TOKEN = (namePattern) =>
+  `(?:(?:[^\\s'"\`;|&()]*[\\\\/])?${namePattern}|'[^'\\r\\n]*[\\\\/]${namePattern}'|"[^"\\r\\n]*[\\\\/]${namePattern}")`;
+
+// 线性时间匹配 uv run 中间标志（值 token 禁止以 '-' 开头，彻底杜绝指数回溯）
+const UV_RUN_FLAGS =
+  "(?:[ \\t]+(?:--(?:extra|group|python|with|directory|package|project|only-group|no-group|from|index|default-index|env-file)[ \\t]+[^-\\s;&|][^\\s;&|]*|--[a-z0-9-]+(?:=[^\\s;&|]+)?|-[Cpwe][ \\t]+[^-\\s;&|][^\\s;&|]*|-[a-zA-Z]+))*";
+
+const VERIFY_COMMAND_RE = new RegExp(
+  "(?:^|&&|\\|\\||[;&|\\r\\n])[ \\t]*" +
+    "(?:[A-Za-z_][A-Za-z0-9_]*=[^\\s;&|]+[ \\t]+)*" +
+    "(?:&[ \\t]*)?" +
+    "(?:" +
+    [
+      `${EXE_TOKEN("(?:npm|pnpm|yarn|bun)(?:\\.(?:cmd|exe))?")}[ \\t]+(?:run[ \\t]+)?(?:test|build|lint|check|typecheck|verify)(?:[:_-][a-z0-9_.-]+)?\\b`,
+      `${EXE_TOKEN("(?:npx|pnpx)(?:\\.(?:cmd|exe))?")}[ \\t]+(?:--?(?:y|yes|no-install)[ \\t]+)?(?:tsc|vitest|jest|playwright|eslint|biome|svelte-check|next[ \\t]+build)\\b`,
+      `${EXE_TOKEN("uv(?:\\.exe)?")}[ \\t]+run${UV_RUN_FLAGS}[ \\t]+(?:pytest|ruff|mypy|vulture|python(?:3(?:\\.\\d+)?)?(?:\\.exe)?|-m[ \\t]+(?:pytest|unittest|mypy|ruff|vulture)|[\\w.-]+[ \\t]+verify(?:-[a-z0-9-]+)?)\\b`,
+      `${EXE_TOKEN("node(?:\\.exe)?")}[ \\t]+--(?:test|check)\\b`,
+      `${EXE_TOKEN("python(?:3(?:\\.\\d+)?)?(?:\\.exe)?")}[ \\t]+-m[ \\t]+(?:pytest|unittest|mypy|ruff|vulture)\\b`,
+      `${EXE_TOKEN("dotnet(?:\\.exe)?")}[ \\t]+test\\b`,
+      `${EXE_TOKEN("cargo(?:\\.exe)?")}[ \\t]+(?:test|check|build)\\b`,
+      `${EXE_TOKEN("go(?:\\.exe)?")}[ \\t]+test\\b`,
+      `${EXE_TOKEN("(?:pytest|vitest|jest|mocha|tsc|eslint|ruff|mypy|vulture|ctest)(?:\\.(?:cmd|exe))?")}(?=$|[ \\t;&|\\r\\n])`,
+    ].join("|") +
+    ")",
+  "i"
+);
+
+/**
+ * 解包 Antigravity transcript.jsonl 中被 JSON 字符串二次编码的 tool_calls[].args 值；
+ * 已解包字符串、数组或对象则原样返回以兼容单测与历史数据。
+ */
+export function unwrapTranscriptArgValue(raw) {
+  if (typeof raw !== "string") return raw;
+  const trimmed = raw.trim();
+  if (trimmed.length < 2) return raw;
+  const first = trimmed[0];
+  const last = trimmed[trimmed.length - 1];
+  const looksJsonEncoded =
+    (first === '"' && last === '"') ||
+    (first === "[" && last === "]") ||
+    (first === "{" && last === "}");
+  if (!looksJsonEncoded) return raw;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return raw;
+  }
+}
+
+const PURE_DOC_OR_STATIC_EXT_RE =
+  /\.(?:md|mdx|txt|rst|adoc|org|png|jpg|jpeg|webp|gif|svg|ico|mp3|wav|mp4|mov|pdf|docx|xlsx|pptx|csv)$/i;
+const PURE_DOC_BASENAME_RE =
+  /^(?:readme|changelog|license|notice|contributing|authors)$/i;
+const EPHEMERAL_SCRATCH_PATH_RE =
+  /\.gemini\/antigravity\/brain\/[^/]+\/scratch(?:\/|$)/i;
+const SYSTEM_GENERATED_PATH_RE = /\/\.system_generated(?:\/|$)/i;
+
+/**
+ * 判断路径是否为纯文档或静态素材（编辑这类文件不应触发「未跑测」代码验证告警）
+ */
+export function isPureDocOrStaticAsset(filePath) {
+  if (typeof filePath !== "string") return false;
+  const normalized = filePath.trim().replace(/\\/g, "/");
+  if (!normalized) return false;
+  const leaf = normalized.split("/").pop() || "";
+  if (!leaf) return false;
+  return PURE_DOC_OR_STATIC_EXT_RE.test(leaf) || PURE_DOC_BASENAME_RE.test(leaf);
+}
+
+/**
+ * 判断原始绝对路径是否属于对话级临时草稿目录或系统生成目录（绝不误伤独立仓库代码目录）
+ */
+export function isEphemeralScratchPath(rawAbsPath) {
+  if (typeof rawAbsPath !== "string") return false;
+  const normalized = rawAbsPath.trim().replace(/\\/g, "/").replace(/\/+/g, "/");
+  if (!normalized) return false;
+  return (
+    EPHEMERAL_SCRATCH_PATH_RE.test(normalized) ||
+    SYSTEM_GENERATED_PATH_RE.test(normalized)
+  );
+}
 
 function classifyToolKind(toolName) {
   const n = String(toolName || "").toLowerCase();
@@ -569,6 +649,9 @@ function cloneExecutionSignals(signals) {
     editedFiles: Array.isArray(signals.editedFiles)
       ? [...signals.editedFiles]
       : [],
+    verifiableEditedFiles: Array.isArray(signals.verifiableEditedFiles)
+      ? [...signals.verifiableEditedFiles]
+      : [],
     toolKinds: Array.isArray(signals.toolKinds) ? [...signals.toolKinds] : [],
     hadToolError: Boolean(signals.hadToolError),
     hasPendingSteps: Boolean(signals.hasPendingSteps),
@@ -586,10 +669,10 @@ function cloneExecutionSignals(signals) {
 /**
  * 零隐私泄露的轻量执行态提取：
  * 仅从最后一轮（最近一次 USER_EXPLICIT 之后）的工具步骤中提取：
- * 1) 触达的脱敏相对文件名（touchedFiles <=6）与实际修改的相对文件名（editedFiles <=6，不含盘符/用户名/文件内容）
+ * 1) 触达的脱敏相对文件名（touchedFiles <=6）、实际修改文件（editedFiles <=6）与实质代码/配置文件（verifiableEditedFiles <=6）
  * 2) 抽象工具类别（<=4 个）
  * 3) 是否运行过测试/构建/检查命令（ranVerifyCommand 仅布尔值，绝不保存或透出命令行原文）
- * 4) 是否存在未完成 checklist 或工具执行失败标记
+ * 4) 是否存在未完成 checklist 或尾端未恢复的工具执行失败标记
  * 5) 非枚举 _rawPathsForGitOnly（本机只读 Git 用）与 _editedRawPathsForUiOnly（<=3 个最新非敏感绝对路径，仅供本机 UI 侧栏预览）
  */
 export function extractLatestTurnExecutionSignals(steps) {
@@ -597,6 +680,8 @@ export function extractLatestTurnExecutionSignals(steps) {
   const seenFiles = new Set();
   const editedFiles = [];
   const seenEditedFiles = new Set();
+  const verifiableEditedFiles = [];
+  const seenVerifiableEditedFiles = new Set();
   const rawPathsForGitOnly = [];
   const allRawPaths = [];
   const allEditedRawPaths = [];
@@ -604,6 +689,9 @@ export function extractLatestTurnExecutionSignals(steps) {
   const toolKinds = [];
   const seenKinds = new Set();
   let hadToolError = false;
+  let latestWaveHadError = false;
+  let waveRanVerify = false;
+  let lastVerifyFailed = false;
   let hasPendingSteps = false;
   let ranVerifyCommand = false;
 
@@ -611,6 +699,7 @@ export function extractLatestTurnExecutionSignals(steps) {
     const result = {
       touchedFiles,
       editedFiles,
+      verifiableEditedFiles,
       toolKinds,
       hadToolError,
       hasPendingSteps,
@@ -654,10 +743,15 @@ export function extractLatestTurnExecutionSignals(steps) {
 
   for (const step of slice) {
     if (!step || typeof step !== "object") continue;
-    if (step.status && /ERROR|FAILED/i.test(String(step.status))) {
-      hadToolError = true;
-    }
     const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
+    if (calls.length > 0) {
+      if (waveRanVerify && !latestWaveHadError) {
+        lastVerifyFailed = false;
+      }
+      latestWaveHadError = false;
+      waveRanVerify = false;
+    }
+
     for (const tc of calls) {
       const name = String(tc?.name || "");
       const isEditTool = EDIT_TOOL_RE.test(name);
@@ -668,20 +762,33 @@ export function extractLatestTurnExecutionSignals(steps) {
         toolKinds.push(kind);
       }
 
-      const args = tc?.args || tc?.arguments;
+      const rawArgs = tc?.args ?? tc?.arguments;
+      const args =
+        typeof rawArgs === "string"
+          ? unwrapTranscriptArgValue(rawArgs)
+          : rawArgs;
       if (args && typeof args === "object") {
-        if (name.toLowerCase() === "update_steps" && Array.isArray(args.steps)) {
-          hasPendingSteps = args.steps.some(
-            (s) => s?.status === "pending" || s?.status === "in_progress"
-          );
+        if (name.toLowerCase() === "update_steps") {
+          const stepsArg = unwrapTranscriptArgValue(args.steps);
+          if (Array.isArray(stepsArg)) {
+            hasPendingSteps = stepsArg.some(
+              (s) => s?.status === "pending" || s?.status === "in_progress"
+            );
+          }
         }
-        for (const [k, v] of Object.entries(args)) {
+        for (const [k, rawVal] of Object.entries(args)) {
+          const v = unwrapTranscriptArgValue(rawVal);
           if (typeof v !== "string") continue;
           const keyLower = k.toLowerCase();
 
-          if (isExecTool && !ranVerifyCommand && COMMAND_KEYS.has(keyLower)) {
+          if (
+            isExecTool &&
+            (!ranVerifyCommand || !waveRanVerify) &&
+            COMMAND_KEYS.has(keyLower)
+          ) {
             if (VERIFY_COMMAND_RE.test(v)) {
               ranVerifyCommand = true;
+              waveRanVerify = true;
             }
           }
 
@@ -700,11 +807,26 @@ export function extractLatestTurnExecutionSignals(steps) {
                 seenEditedFiles.add(safe);
                 editedFiles.push(safe);
               }
+              const isVerifiableEdit =
+                !isPureDocOrStaticAsset(safe) &&
+                (!trimmedPath || !isEphemeralScratchPath(trimmedPath));
+              if (isVerifiableEdit) {
+                // 在先前验证命令之后又改动了代码/配置文件，则旧验证失效，须重新跑测
+                ranVerifyCommand = false;
+                if (
+                  verifiableEditedFiles.length < 6 &&
+                  !seenVerifiableEditedFiles.has(safe)
+                ) {
+                  seenVerifiableEditedFiles.add(safe);
+                  verifiableEditedFiles.push(safe);
+                }
+              }
               if (
                 trimmedPath &&
                 !/^https?:\/\//i.test(trimmedPath) &&
                 !/[\r\n]/.test(trimmedPath) &&
-                path.isAbsolute(trimmedPath)
+                path.isAbsolute(trimmedPath) &&
+                !isEphemeralScratchPath(trimmedPath)
               ) {
                 const leaf = path.basename(trimmedPath);
                 if (leaf && !SENSITIVE_FILENAME_RE.test(leaf)) {
@@ -716,7 +838,19 @@ export function extractLatestTurnExecutionSignals(steps) {
         }
       }
     }
+
+    if (step.status && /ERROR|FAILED/i.test(String(step.status))) {
+      latestWaveHadError = true;
+      if (waveRanVerify) {
+        lastVerifyFailed = true;
+      }
+    }
   }
+
+  if (waveRanVerify && !latestWaveHadError) {
+    lastVerifyFailed = false;
+  }
+  hadToolError = Boolean(latestWaveHadError || lastVerifyFailed);
 
   const seenDirs = new Set();
   for (let i = allRawPaths.length - 1; i >= 0; i--) {
@@ -734,13 +868,23 @@ export function extractLatestTurnExecutionSignals(steps) {
   }
 
   const seenEditedRaw = new Set();
+  const nonVerifiableEditedRawPaths = [];
   for (let i = allEditedRawPaths.length - 1; i >= 0; i--) {
     const rawPath = allEditedRawPaths[i];
     const normKey = rawPath.replace(/\\/g, "/").toLowerCase();
     if (seenEditedRaw.has(normKey)) continue;
     seenEditedRaw.add(normKey);
-    editedRawPathsForUiOnly.push(rawPath);
+    if (!isPureDocOrStaticAsset(rawPath) && !isEphemeralScratchPath(rawPath)) {
+      if (editedRawPathsForUiOnly.length < 3) {
+        editedRawPathsForUiOnly.push(rawPath);
+      }
+    } else {
+      nonVerifiableEditedRawPaths.push(rawPath);
+    }
+  }
+  for (const rawPath of nonVerifiableEditedRawPaths) {
     if (editedRawPathsForUiOnly.length >= 3) break;
+    editedRawPathsForUiOnly.push(rawPath);
   }
 
   return makeSignalsResult();

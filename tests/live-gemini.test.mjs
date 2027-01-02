@@ -13,7 +13,7 @@ import {
   steerPromptText,
 } from "../src/core.mjs";
 
-test("live: v0.7.0 已安装插件真实读取本地 brain，验证 fast/deep 双轨与 steerPromptText 极速微调（不改动真实画像）", async (t) => {
+test("live: v0.7.1 已安装插件真实读取本地 brain，验证 fast/deep 双轨与 steerPromptText 极速微调（不改动真实画像）", async (t) => {
   const apiKey = resolveGeminiApiKey();
   if (!apiKey) {
     t.skip("未检测到 GEMINI_API_KEY，跳过线上联调测试");
@@ -46,7 +46,7 @@ test("live: v0.7.0 已安装插件真实读取本地 brain，验证 fast/deep �
   assert.ok(fs.existsSync(installedServer), "请先运行 npm run install:plugin");
 
   const client = new Client(
-    { name: "npp-live-smoke", version: "0.7.0" },
+    { name: "npp-live-smoke", version: "0.7.1" },
     { capabilities: {} }
   );
   const transport = new StdioClientTransport({
@@ -115,7 +115,7 @@ test("live: v0.7.0 已安装插件真实读取本地 brain，验证 fast/deep �
     assert.ok(deepPred.candidates.length >= 3 && deepPred.candidates.length <= 4);
     assert.ok(!JSON.stringify(deepRes).includes(apiKey), "deep 轨严禁泄漏 API Key");
 
-    // 3) 验证同轨缓存命中与 v0.7.0 降级不缓存 + 熔断绕行
+    // 3) 验证同轨缓存命中与 v0.7.1 降级不缓存 + 熔断绕行
     let deepSecondSummary = "";
     if (!fastPred.fallbackUsed && !fastPred.circuitBypassed) {
       const fastCachedRes = await client.callTool({
@@ -152,7 +152,7 @@ test("live: v0.7.0 已安装插件真实读取本地 brain，验证 fast/deep �
       assert.equal(
         deepSecondPred?.fromCache,
         false,
-        "v0.7.0 降级/熔断响应不应写入 predictionCache"
+        "v0.7.1 降级/熔断响应不应写入 predictionCache"
       );
       if (
         deepPred.requestedModel &&
@@ -226,13 +226,13 @@ test("live: v0.7.0 已安装插件真实读取本地 brain，验证 fast/deep �
       : "git=无";
 
     console.log(
-      `[live v0.7.0] 实测通过: "${targetConv.title}" (step #${deepPred.basedOnStepIndex}, ${deepPred.turnCountUsed} 轮, 领域=${domainTag}, ${gitTag}, defaultModel=${GEMINI_MODEL})`
+      `[live v0.7.1] 实测通过: "${targetConv.title}" (step #${deepPred.basedOnStepIndex}, ${deepPred.turnCountUsed} 轮, 领域=${domainTag}, ${gitTag}, defaultModel=${GEMINI_MODEL})`
     );
     console.log(
-      `[live v0.7.0] 延迟对比: fast=${fastMs}ms (wall ${fastWallMs}ms, used=${fastPred.model}, api=${fastPred.apiUsed}, thinking=${fastPred.effectiveThinkingLevel || fastPred.thinkingLevel}) vs deep=${deepMs}ms (wall ${deepWallMs}ms, requested=${deepPred.requestedModel || deepPred.model}, used=${deepPred.model}, api=${deepPred.apiUsed}, thinking=${deepPred.effectiveThinkingLevel || deepPred.thinkingLevel}, circuitBypassed=${Boolean(deepPred.circuitBypassed)}, fallback=${Boolean(deepPred.fallbackUsed)}${deepPred.fallbackReason ? `:${deepPred.fallbackReason}` : ""}) | ${deepSecondSummary}`
+      `[live v0.7.1] 延迟对比: fast=${fastMs}ms (wall ${fastWallMs}ms, used=${fastPred.model}, api=${fastPred.apiUsed}, thinking=${fastPred.effectiveThinkingLevel || fastPred.thinkingLevel}) vs deep=${deepMs}ms (wall ${deepWallMs}ms, requested=${deepPred.requestedModel || deepPred.model}, used=${deepPred.model}, api=${deepPred.apiUsed}, thinking=${deepPred.effectiveThinkingLevel || deepPred.thinkingLevel}, circuitBypassed=${Boolean(deepPred.circuitBypassed)}, fallback=${Boolean(deepPred.fallbackUsed)}${deepPred.fallbackReason ? `:${deepPred.fallbackReason}` : ""}) | ${deepSecondSummary}`
     );
     console.log(
-      `[live v0.7.0] 微调实测 (shorter, via=${hasSteerTool ? "mcp:app_steer_prompt" : "core:steerPromptText"}): ${steerMs}ms (wall ${steerWallMs}ms, used=${steerOut.model}, ${steerSample.length}字 -> ${steerOut.text.length}字) => ${steerOut.text}`
+      `[live v0.7.1] 微调实测 (shorter, via=${hasSteerTool ? "mcp:app_steer_prompt" : "core:steerPromptText"}): ${steerMs}ms (wall ${steerWallMs}ms, used=${steerOut.model}, ${steerSample.length}字 -> ${steerOut.text.length}字) => ${steerOut.text}`
     );
     console.log("  --- track=fast (Flash-Lite 3.5) ---");
     for (const c of fastPred.candidates) {

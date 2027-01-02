@@ -21,6 +21,7 @@ import {
   buildLocalOpenLoopRadar,
   computeMemoryStats,
   defaultModelHealth,
+  deleteDistilledPersonaRule,
   deleteStyleMemory,
   distillPersonaSuggestions,
   ensurePersonaFile,
@@ -28,9 +29,11 @@ import {
   inspectLatestTurnRadarInputs,
   inspectTranscriptSummary,
   inspectWorkspaceGitState,
+  listDistilledPersonaRules,
   listStyleMemoryEntries,
   listTopLevelConversations,
   loadUiPrefs,
+  normalizeMemoryReplyText,
   predictNextSentences,
   recordStyleMemory,
   redactSecrets,
@@ -197,6 +200,10 @@ async function buildPollState(
   const memoryStats = computeMemoryStats(config.memoryPath, 20, {
     lastDistilledAt: prefs.lastDistilledAt,
   });
+  const distilledSummary = listDistilledPersonaRules(
+    effectivePersonaPath,
+    config.defaultPersonaPath || DEFAULT_TEMPLATE_PERSONA_PATH
+  );
 
   let radar = null;
   if (activeConv?.id && activeConv.turnStatus !== "empty") {
@@ -244,6 +251,9 @@ async function buildPollState(
     dualTrack: prefs.dualTrack,
     fastTrackModel: FAST_TRACK_MODEL,
     memoryStats,
+    distilledRuleCount: distilledSummary.count,
+    maxDistilledRules: distilledSummary.maxRules,
+    remainingDistillSlots: distilledSummary.remainingSlots,
     prefs,
     personaPath: effectivePersonaPath,
     personaFileUri: pathToFileURL(effectivePersonaPath).href,
@@ -271,7 +281,7 @@ export function createPredictorServer(customOpts = {}) {
   const server = new Server(
     {
       name: "next-prompt-predictor",
-      version: "0.7.0",
+      version: "0.7.1",
     },
     {
       capabilities: {
@@ -611,6 +621,31 @@ export function createPredictorServer(customOpts = {}) {
             },
           },
         },
+        {
+          name: "app_manage_persona_rules",
+          title: "管理画像末尾蒸馏小节规则",
+          description:
+            "仅供侧边栏记忆抽屉列出或删除 persona_prompt.md 末尾专属蒸馏小节中的自动提炼规则，绝不触碰手写主画像。",
+          inputSchema: {
+            type: "object",
+            properties: {
+              action: {
+                type: "string",
+                enum: ["list", "delete"],
+              },
+              id: { type: "string" },
+            },
+            required: ["action"],
+          },
+          annotations: {
+            readOnlyHint: false,
+          },
+          _meta: {
+            ui: {
+              visibility: ["app"],
+            },
+          },
+        },
       ],
     };
   });
@@ -752,20 +787,52 @@ export function createPredictorServer(customOpts = {}) {
 
       if (toolName === "app_record_feedback") {
         const prefs = loadUiPrefs(config.prefsPath);
+        const outcome =
+          typeof args.outcome === "string" ? args.outcome : "self_written";
+        const userReply =
+          typeof args.userReply === "string" ? args.userReply : "";
+        const pinned = Boolean(args.pinned);
+        const normalizedReply = normalizeMemoryReplyText(userReply);
+        const matchedQuickPhrase =
+          outcome === "self_written" &&
+          !pinned &&
+          Boolean(normalizedReply) &&
+          Array.isArray(prefs.quickPhrases) &&
+          prefs.quickPhrases.some((p) => {
+            const pText = normalizeMemoryReplyText(p?.text || "");
+            return (
+              Boolean(pText) &&
+              pText.toLowerCase() === normalizedReply.toLowerCase()
+            );
+          });
+
+        if (matchedQuickPhrase) {
+          const memoryStats = computeMemoryStats(config.memoryPath, 20, {
+            lastDistilledAt: prefs.lastDistilledAt,
+          });
+          return {
+            content: [{ type: "text", text: "skipped_quick_phrase" }],
+            structuredContent: {
+              kind: "feedback_recorded",
+              recorded: false,
+              memoryStats,
+            },
+          };
+        }
+
         const rec = recordStyleMemory(config.memoryPath, {
           conversationId:
             typeof args.conversationId === "string" ? args.conversationId : "",
           stepIndex:
             typeof args.stepIndex === "number" ? args.stepIndex : null,
-          outcome:
-            typeof args.outcome === "string" ? args.outcome : "self_written",
+          outcome,
           aiHook: typeof args.aiHook === "string" ? args.aiHook : "",
-          userReply: typeof args.userReply === "string" ? args.userReply : "",
+          userReply,
           predictedTop1:
             typeof args.predictedTop1 === "string" ? args.predictedTop1 : "",
           scene: typeof args.scene === "string" ? args.scene : "",
           domains: Array.isArray(args.domains) ? args.domains : [],
-          pinned: Boolean(args.pinned),
+          pinned,
         });
         const memoryStats = computeMemoryStats(config.memoryPath, 20, {
           lastDistilledAt: prefs.lastDistilledAt,
@@ -885,11 +952,18 @@ export function createPredictorServer(customOpts = {}) {
             lastDistilledAt: savedPrefs.lastDistilledAt,
           });
         }
+        const distilledSummary = listDistilledPersonaRules(
+          config.personaPath,
+          config.defaultPersonaPath || DEFAULT_TEMPLATE_PERSONA_PATH
+        );
         return {
           content: [{ type: "text", text: "distilled" }],
           structuredContent: {
             kind: "distill_result",
             ...distilled,
+            distilledRuleCount: distilledSummary.count,
+            maxDistilledRules: distilledSummary.maxRules,
+            remainingDistillSlots: distilledSummary.remainingSlots,
             ...(memoryStats ? { memoryStats } : {}),
           },
         };
@@ -903,7 +977,7 @@ export function createPredictorServer(customOpts = {}) {
           config.defaultPersonaPath || DEFAULT_TEMPLATE_PERSONA_PATH
         );
         let prefs = loadUiPrefs(config.prefsPath);
-        if (applied.addedCount > 0 || applied.skippedCount > 0) {
+        if (applied.ok && (applied.addedCount > 0 || applied.skippedCount > 0)) {
           prefs = saveUiPrefs(config.prefsPath, {
             lastDistilledAt: new Date().toISOString(),
           });
@@ -912,13 +986,69 @@ export function createPredictorServer(customOpts = {}) {
           lastDistilledAt: prefs.lastDistilledAt,
         });
         return {
-          content: [{ type: "text", text: "applied" }],
+          content: [
+            {
+              type: "text",
+              text: applied.ok ? "applied" : applied.error || "cap_reached",
+            },
+          ],
           structuredContent: {
             kind: "persona_rules_applied",
+            ok: Boolean(applied.ok),
+            capReached: Boolean(applied.capReached),
+            error: applied.error || "",
             addedCount: applied.addedCount,
             skippedCount: applied.skippedCount,
             addedRules: applied.addedRules,
+            distilledRuleCount: applied.existingCount,
+            maxDistilledRules: applied.maxRules,
+            remainingDistillSlots: applied.remainingSlots,
             memoryStats,
+          },
+        };
+      }
+
+      if (toolName === "app_manage_persona_rules") {
+        const action =
+          typeof args.action === "string" ? args.action.trim() : "list";
+        const id = typeof args.id === "string" ? args.id.trim() : "";
+        const defaultPersona =
+          config.defaultPersonaPath || DEFAULT_TEMPLATE_PERSONA_PATH;
+        if (action === "delete") {
+          const out = deleteDistilledPersonaRule(
+            config.personaPath,
+            id,
+            defaultPersona
+          );
+          return {
+            content: [
+              { type: "text", text: out.ok ? "deleted" : out.error || "noop" },
+            ],
+            structuredContent: {
+              kind: "persona_rules_list",
+              ok: Boolean(out.ok),
+              error: out.error || "",
+              rules: out.rules,
+              count: out.count,
+              maxRules: out.maxRules,
+              remainingSlots: out.remainingSlots,
+            },
+          };
+        }
+        const listed = listDistilledPersonaRules(
+          config.personaPath,
+          defaultPersona
+        );
+        return {
+          content: [{ type: "text", text: "listed" }],
+          structuredContent: {
+            kind: "persona_rules_list",
+            ok: true,
+            error: "",
+            rules: listed.rules,
+            count: listed.count,
+            maxRules: listed.maxRules,
+            remainingSlots: listed.remainingSlots,
           },
         };
       }

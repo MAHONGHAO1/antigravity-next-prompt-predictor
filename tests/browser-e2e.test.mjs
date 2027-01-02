@@ -348,6 +348,24 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
   ];
   let mockMemSeq = 3;
   let mockLastDistilledAt = "";
+  const MAX_MOCK_DISTILLED_RULES = 12;
+  let mockPersonaRules = [
+    {
+      id: "pr_seed_1",
+      text: "排查问题先只读核查真实日志与根因，确认后再动代码。",
+    },
+    {
+      id: "pr_seed_2",
+      text: "技术说明一律说人话、直给核心结论，禁用空心黑话。",
+    },
+    {
+      id: "pr_seed_3",
+      text: "局部修复严格收束在目标模块，禁止顺手重构无关文件。",
+    },
+  ];
+  let mockPersonaRuleSeq = 4;
+  let forceCircuitBypassStep = null;
+  let deletePersonaRuleDelayMs = 0;
   let steerSharperDelayMs = 0;
   let applyDistillDelayMs = 0;
   let distillReturnEmptyRules = false;
@@ -357,13 +375,22 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
   let mockLocalRadar = {
     severity: "warn",
     badge: "未跑测",
-    summary: "本轮改了 2 个文件，未见测试或构建验证",
+    summary: "本轮改了 2 个代码/配置文件，未见测试或构建验证",
     detail: "",
     source: "local",
     primaryFileLabel: "src/gemini.mjs",
     primaryFileUri: mockRadarFileUri,
   };
   let mockAppliedRulesLog = [];
+
+  const getMockDistillCapacity = () => {
+    const count = mockPersonaRules.length;
+    return {
+      distilledRuleCount: count,
+      maxDistilledRules: MAX_MOCK_DISTILLED_RULES,
+      remainingDistillSlots: Math.max(0, MAX_MOCK_DISTILLED_RULES - count),
+    };
+  };
 
   const getMockMemoryStats = () => {
     const pinnedCount = mockMemories.filter((m) => m.pinned).length;
@@ -409,7 +436,8 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
 
   const initState = await buildFixturePollState(brainDir);
   initState.memoryStats = getMockMemoryStats();
-  initState.radar = { ...mockLocalRadar };
+  initState.radar = mockLocalRadar ? { ...mockLocalRadar } : null;
+  Object.assign(initState, getMockDistillCapacity());
   assert.equal(initState.activeConversationId, FIXTURE_IDS.mainReady);
 
   const hostPageHtml = createHostPageHtml(appHtmlWithCsp, {
@@ -464,9 +492,11 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
             state.dualTrack = mockPrefs.dualTrack;
             state.memoryStats = getMockMemoryStats();
             state.prefs = { ...mockPrefs, lastDistilledAt: mockLastDistilledAt };
+            Object.assign(state, getMockDistillCapacity());
             state.radar =
               state.activeConversationId === FIXTURE_IDS.mainReady &&
-              state.turnStatus !== "empty"
+              state.turnStatus !== "empty" &&
+              mockLocalRadar
                 ? { ...mockLocalRadar }
                 : null;
             result = {
@@ -571,6 +601,33 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
                 fallbackReason: "",
               },
             };
+          } else if (name === "app_manage_persona_rules") {
+            const action = String(args?.action || "list");
+            const targetId = String(args?.id || "");
+            if (action === "delete" && deletePersonaRuleDelayMs > 0) {
+              await wait(deletePersonaRuleDelayMs);
+            }
+            let ok = true;
+            let error = "";
+            if (action === "delete") {
+              const prevLen = mockPersonaRules.length;
+              mockPersonaRules = mockPersonaRules.filter((r) => r.id !== targetId);
+              ok = mockPersonaRules.length < prevLen;
+              if (!ok) error = "未找到对应蒸馏规则";
+            }
+            const cap = getMockDistillCapacity();
+            result = {
+              content: [{ type: "text", text: ok ? "ok" : error || "noop" }],
+              structuredContent: {
+                kind: "persona_rules_list",
+                ok,
+                error,
+                rules: mockPersonaRules.map((r) => ({ ...r })),
+                count: cap.distilledRuleCount,
+                maxRules: cap.maxDistilledRules,
+                remainingSlots: cap.remainingDistillSlots,
+              },
+            };
           } else if (name === "app_distill_persona") {
             if (distillReturnEmptyRules) {
               mockLastDistilledAt = new Date(Date.now() + 120_000).toISOString();
@@ -583,6 +640,7 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
                   modelLabel: "4 Hydrogen",
                   durationMs: 120,
                   rules: [],
+                  ...getMockDistillCapacity(),
                   memoryStats: getMockMemoryStats(),
                 },
               };
@@ -595,24 +653,28 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
                   model: mockPrefs.model,
                   modelLabel: "4 Hydrogen",
                   durationMs: 180,
+                  ...getMockDistillCapacity(),
                   rules: [
                     {
                       id: "r_1",
                       title: "先证据后结论",
                       rule: "修 Bug 或验收前先贴真实终端日志与根因，不凭印象拍板。",
                       evidence: "多次将客套句改写为要求贴真实测试输出",
+                      overlapHint: "与既有“先只读核查真实日志”规则接近，可按需保留一条",
                     },
                     {
                       id: "r_2",
                       title: "去掉机器腔",
                       rule: "文档与说明一律说人话、直给重点，禁用空洞套话。",
                       evidence: "多次亲写要求重写首屏文案",
+                      overlapHint: "",
                     },
                     {
                       id: "r_3",
                       title: "收束最小范围",
                       rule: "局部修复只动目标模块，严禁顺手重构无关文件。",
                       evidence: "黄金样本与改写样本高频出现最小范围约束",
+                      overlapHint: "",
                     },
                   ],
                 },
@@ -623,18 +685,50 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
               await wait(applyDistillDelayMs);
             }
             const incoming = Array.isArray(args?.rules) ? args.rules : [];
-            mockAppliedRulesLog.push(incoming);
-            mockLastDistilledAt = new Date(Date.now() + 60_000).toISOString();
-            result = {
-              content: [{ type: "text", text: "applied" }],
-              structuredContent: {
-                kind: "persona_rules_applied",
-                addedCount: incoming.length,
-                skippedCount: 0,
-                addedRules: incoming,
-                memoryStats: getMockMemoryStats(),
-              },
-            };
+            const remaining = Math.max(
+              0,
+              MAX_MOCK_DISTILLED_RULES - mockPersonaRules.length
+            );
+            if (incoming.length > remaining) {
+              const cap = getMockDistillCapacity();
+              result = {
+                content: [{ type: "text", text: "cap_reached" }],
+                structuredContent: {
+                  kind: "persona_rules_applied",
+                  ok: false,
+                  capReached: true,
+                  error: `已达 ${MAX_MOCK_DISTILLED_RULES} 条上限，请先去「已提炼」删旧腾位`,
+                  addedCount: 0,
+                  skippedCount: 0,
+                  addedRules: [],
+                  ...cap,
+                  memoryStats: getMockMemoryStats(),
+                },
+              };
+            } else {
+              mockAppliedRulesLog.push(incoming);
+              for (const ruleText of incoming) {
+                mockPersonaRules.push({
+                  id: `pr_applied_${mockPersonaRuleSeq++}`,
+                  text: ruleText,
+                });
+              }
+              mockLastDistilledAt = new Date(Date.now() + 60_000).toISOString();
+              result = {
+                content: [{ type: "text", text: "applied" }],
+                structuredContent: {
+                  kind: "persona_rules_applied",
+                  ok: true,
+                  capReached: false,
+                  error: "",
+                  addedCount: incoming.length,
+                  skippedCount: 0,
+                  addedRules: incoming,
+                  ...getMockDistillCapacity(),
+                  memoryStats: getMockMemoryStats(),
+                },
+              };
+            }
           } else if (name === "app_predict_next") {
             const convId = args?.conversationId;
             const draftHint = String(args?.draftHint || "").trim();
@@ -662,8 +756,14 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
               await wait(380);
             }
 
+            const bypassStep = forceCircuitBypassStep;
+            if (bypassStep !== null && !isDraftExpand) {
+              forceCircuitBypassStep = null;
+            }
+            const effectiveStep = bypassStep !== null ? bypassStep : stepAnchor;
+            const effectiveModel = bypassStep !== null ? "gemini-4-hydrogen" : reqModel;
             const modelMeta =
-              MODEL_OPTIONS.find((m) => m.id === reqModel) || { shortLabel: reqModel };
+              MODEL_OPTIONS.find((m) => m.id === effectiveModel) || { shortLabel: effectiveModel };
             const fastTopText =
               stepAnchor >= 40
                 ? FAST_40_TOP1
@@ -689,8 +789,8 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
                 kind: "prediction_result",
                 conversationId: convId || null,
                 track,
-                model: reqModel,
-                modelLabel: modelMeta.shortLabel || reqModel,
+                model: effectiveModel,
+                modelLabel: modelMeta.shortLabel || effectiveModel,
                 apiUsed: "interactions",
                 thinkingLevel:
                   track === "fast"
@@ -706,26 +806,30 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
                 domainLabels: ["代码研发"],
                 radar: isDraftExpand
                   ? mockLocalRadar
-                  : stepAnchor >= 36
-                    ? {
-                        severity: "info",
-                        badge: "待拍板",
-                        summary: "优先确认降级策略再提交",
-                        detail: mockLocalRadar.summary,
-                        source: "hybrid",
-                        primaryFileLabel: mockLocalRadar.primaryFileLabel,
-                        primaryFileUri: mockLocalRadar.primaryFileUri,
-                      }
-                    : {
-                        severity: "warn",
-                        badge: "未跑测",
-                        summary: mockLocalRadar.summary,
-                        detail: "建议补跑离线单测确认边界",
-                        source: "hybrid",
-                        primaryFileLabel: mockLocalRadar.primaryFileLabel,
-                        primaryFileUri: mockLocalRadar.primaryFileUri,
-                      },
-                circuitBypassed: false,
+                  : !mockLocalRadar
+                    ? null
+                    : stepAnchor >= 36
+                      ? {
+                          severity: "info",
+                          badge: "待闭环",
+                          summary: "优先确认降级策略再提交",
+                          detail: mockLocalRadar.summary,
+                          source: "hybrid",
+                          primaryFileLabel: mockLocalRadar.primaryFileLabel,
+                          primaryFileUri: mockLocalRadar.primaryFileUri,
+                        }
+                      : {
+                          severity: "warn",
+                          badge: "未跑测",
+                          summary: mockLocalRadar.summary,
+                          detail: "建议补跑离线单测确认边界",
+                          source: "hybrid",
+                          primaryFileLabel: mockLocalRadar.primaryFileLabel,
+                          primaryFileUri: mockLocalRadar.primaryFileUri,
+                        },
+                circuitBypassed: bypassStep !== null,
+                fallbackUsed: bypassStep !== null,
+                fallbackReason: bypassStep !== null ? "原模型冷却中" : "",
                 durationMs:
                   track === "fast"
                     ? 30
@@ -742,11 +846,12 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
                       : "verify_or_probe",
                 isDraftExpand,
                 aiClosingHook: "方案已就绪，要不要直接开工？",
-                basedOnStepIndex: stepAnchor,
-                latestStepIndex: stepAnchor,
+                basedOnStepIndex: effectiveStep,
+                latestStepIndex: effectiveStep,
                 turnCountUsed: 5,
                 generatedAt: new Date().toISOString(),
                 fromCache: false,
+                ...getMockDistillCapacity(),
                 candidates: isDraftExpand
                   ? [
                       { kind: "rank_1", label: draftMode === "polish" ? "★ 精炼直发" : "★ 直白扩写", text: `关于${draftHint}，按最小方案加个兜底。` },
@@ -950,8 +1055,11 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
     for (let i = 0; i < 60; i++) {
       readySnapshot = await evalIframe(`(() => {
         const cards = [...document.querySelectorAll(".card")];
+        const statusEl = document.getElementById("status-text");
         return {
-          statusText: document.getElementById("status-text")?.textContent || "",
+          statusText: statusEl?.textContent || "",
+          statusScrollW: statusEl?.scrollWidth || 0,
+          statusClientW: statusEl?.clientWidth || 0,
           selectVal: document.getElementById("session-select")?.value || "",
           optionCount: document.getElementById("session-select")?.options?.length || 0,
           cardCount: cards.length,
@@ -978,7 +1086,15 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
     assert.ok(initTracks.includes("fast"), `双轨首屏必须并发触发 fast 轨: ${JSON.stringify(initTracks)}`);
     assert.ok(initTracks.includes("deep"), `双轨首屏必须并发触发 deep 轨: ${JSON.stringify(initTracks)}`);
     assert.equal(readySnapshot.selectVal, FIXTURE_IDS.mainReady);
-    assert.ok(readySnapshot.statusText.includes("已绑定"));
+    assert.equal(
+      readySnapshot.statusText,
+      "基于 step #34 · 4 Hydrogen",
+      `P2-5: 常规绑定态状态栏应省略冗余“已绑定本对话”并完整展示型号: ${readySnapshot.statusText}`
+    );
+    assert.ok(
+      readySnapshot.statusScrollW <= readySnapshot.statusClientW,
+      `P2-5: 常规绑定态状态栏在 380px 下不得截断 (scrollW=${readySnapshot.statusScrollW}, clientW=${readySnapshot.statusClientW})`
+    );
     assert.equal(readySnapshot.optionCount, 3);
     assert.equal(readySnapshot.cardCount, 4);
     assert.equal(readySnapshot.activeIdx, 0);
@@ -986,12 +1102,28 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
     assert.equal(readySnapshot.inputVal, DEEP_34_TOP1);
     assert.equal(readySnapshot.upgradeVisible, false, "静默升级后不得弹出切换横幅");
 
-    // v0.7.0 闭环雷达条验证：首屏 0ms warn 雷达 + prediction_result 融合 detail 提示 + 点击 #radar-file-btn 调 toggle-aux-pane
+    // v0.7.1 真·按需微调栏：自动预填 Top-1 后 #steer-bar 必须保持 0px 隐藏
+    const autoPrefillSteerSnap = await evalIframe(`(() => {
+      const bar = document.getElementById("steer-bar");
+      const rect = bar.getBoundingClientRect();
+      return {
+        visible: bar.classList.contains("visible"),
+        height: Math.round(rect.height),
+        inputVal: document.getElementById("composer-input").value,
+      };
+    })()`);
+    assert.equal(autoPrefillSteerSnap.inputVal, DEEP_34_TOP1);
+    assert.equal(autoPrefillSteerSnap.visible, false, "v0.7.1: 自动预填 Top-1 后 #steer-bar 必须默认隐藏");
+    assert.equal(autoPrefillSteerSnap.height, 0, "v0.7.1: 隐藏态 #steer-bar 高度必须为 0px");
+
+    // v0.7.1 闭环雷达条验证：首屏 0ms warn 雷达 + prediction_result 融合 detail 提示 + 文件按钮分离省略名与固定 ↗ + 点击 #radar-file-btn 调 toggle-aux-pane
     const radarInitSnap = await evalIframe(`(() => {
       const strip = document.getElementById("radar-strip");
       const badge = document.getElementById("radar-badge");
       const summary = document.getElementById("radar-summary");
       const fileBtn = document.getElementById("radar-file-btn");
+      const nameEl = fileBtn?.querySelector(".radar-file-name");
+      const arrowEl = fileBtn?.querySelector(".radar-file-arrow");
       return {
         visible: strip?.classList.contains("visible") || false,
         isWarn: strip?.classList.contains("sev-warn") || false,
@@ -999,19 +1131,21 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
         summaryText: summary?.textContent || "",
         stripTitle: strip?.title || "",
         fileBtnHidden: fileBtn?.hidden ?? true,
-        fileBtnText: fileBtn?.textContent || "",
+        fileNameText: nameEl?.textContent || "",
+        fileArrowText: arrowEl?.textContent || "",
       };
     })()`);
     assert.equal(radarInitSnap.visible, true, "#radar-strip 应在首屏立即可见");
     assert.equal(radarInitSnap.isWarn, true, "warn 告警等级不得被模型降级冲淡");
     assert.equal(radarInitSnap.badgeText, "未跑测");
-    assert.ok(radarInitSnap.summaryText.includes("本轮改了 2 个文件"));
+    assert.ok(radarInitSnap.summaryText.includes("本轮改了 2 个代码/配置文件"));
     assert.ok(
       radarInitSnap.stripTitle.includes("建议补跑离线单测确认边界"),
       `prediction_result 应把 radarNote 融合进 tooltip detail: ${radarInitSnap.stripTitle}`
     );
     assert.equal(radarInitSnap.fileBtnHidden, false);
-    assert.equal(radarInitSnap.fileBtnText, "src/gemini.mjs ↗");
+    assert.equal(radarInitSnap.fileNameText, "src/gemini.mjs");
+    assert.equal(radarInitSnap.fileArrowText, "↗");
 
     await evalIframe(`document.getElementById("radar-file-btn").click();`);
     let auxPaneCalls = [];
@@ -1026,7 +1160,114 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
       uri: mockRadarFileUri,
     });
 
-    // 物理防闪烁验证：跨越真实 2.5s 自动轮询，卡片、#radar-strip、#steer-bar 与 #memory-drawer DOM 节点均零重建
+    // v0.7.1 长中文路径下 #radar-file-btn 固定 ↗ 绝不越界裁切 + 状态栏「冷却绕过 → 4 Hydrogen」380px 不截断
+    const savedInitialRadar = { ...mockLocalRadar };
+    mockLocalRadar = {
+      ...mockLocalRadar,
+      primaryFileLabel: "04_复盘沉淀/超长中文模块路径测试_端到端箭头不裁切规范文件.mjs",
+    };
+    forceCircuitBypassStep = 271;
+    await evalIframe(`document.getElementById("btn-refresh").click();`);
+    let bypassArrowSnap = null;
+    for (let i = 0; i < 35; i++) {
+      bypassArrowSnap = await evalIframe(`(() => {
+        const statusEl = document.getElementById("status-text");
+        const fileBtn = document.getElementById("radar-file-btn");
+        const arrowEl = fileBtn?.querySelector(".radar-file-arrow");
+        const btnRect = fileBtn?.getBoundingClientRect();
+        const arrowRect = arrowEl?.getBoundingClientRect();
+        return {
+          statusText: statusEl?.textContent || "",
+          statusScrollW: statusEl?.scrollWidth || 0,
+          statusClientW: statusEl?.clientWidth || 0,
+          fileName: fileBtn?.querySelector(".radar-file-name")?.textContent || "",
+          arrowText: arrowEl?.textContent || "",
+          arrowWidth: arrowRect?.width || 0,
+          arrowRight: arrowRect?.right || 0,
+          btnRight: btnRect?.right || 0,
+          arrowLeft: arrowRect?.left || 0,
+          btnLeft: btnRect?.left || 0,
+          steerVisible: document.getElementById("steer-bar")?.classList.contains("visible") || false,
+        };
+      })()`);
+      if (
+        bypassArrowSnap.statusText.includes("冷却绕过 → 4 Hydrogen") &&
+        bypassArrowSnap.fileName.includes("超长中文模块路径测试")
+      ) {
+        break;
+      }
+      await wait(60);
+    }
+    assert.equal(
+      bypassArrowSnap.statusText,
+      "基于 step #271 · 冷却绕过 → 4 Hydrogen",
+      `v0.7.1 状态栏熔断文案不符: ${bypassArrowSnap.statusText}`
+    );
+    assert.ok(
+      bypassArrowSnap.statusScrollW <= bypassArrowSnap.statusClientW,
+      `v0.7.1 380px 下状态栏不得截断 (scrollWidth=${bypassArrowSnap.statusScrollW}, clientWidth=${bypassArrowSnap.statusClientW})`
+    );
+    assert.equal(bypassArrowSnap.arrowText, "↗");
+    assert.ok(bypassArrowSnap.arrowWidth > 0, "固定 ↗ 必须具有可见宽度");
+    assert.ok(
+      bypassArrowSnap.arrowRight <= bypassArrowSnap.btnRight + 0.5 &&
+        bypassArrowSnap.arrowLeft >= bypassArrowSnap.btnLeft,
+      `v0.7.1 长中文路径下 .radar-file-arrow 必须保留在按钮内 (arrowRight=${bypassArrowSnap.arrowRight}, btnRight=${bypassArrowSnap.btnRight})`
+    );
+    assert.equal(
+      bypassArrowSnap.steerVisible,
+      false,
+      "换一批自动预填 Top-1 后 #steer-bar 仍应保持隐藏"
+    );
+
+    // v0.7.1 默认干净态（0px 雷达 + 0px 微调栏）下 380x680 首屏完整露出全部 4 张候选卡（零折叠）
+    mockLocalRadar = null;
+    await evalIframe(`(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      document.getElementById("btn-refresh").click();
+    })()`);
+    let clean4CardsSnap = null;
+    for (let i = 0; i < 35; i++) {
+      clean4CardsSnap = await evalIframe(`(() => {
+        const radarRect = document.getElementById("radar-strip").getBoundingClientRect();
+        const steerRect = document.getElementById("steer-bar").getBoundingClientRect();
+        const area = document.getElementById("candidates-area");
+        const areaRect = area.getBoundingClientRect();
+        const cards = [...area.querySelectorAll(".card")];
+        const lastRect = cards[cards.length - 1]?.getBoundingClientRect();
+        return {
+          radarHeight: Math.round(radarRect.height),
+          steerHeight: Math.round(steerRect.height),
+          cardCount: cards.length,
+          areaBottom: Math.round(areaRect.bottom),
+          lastCardBottom: Math.round(lastRect?.bottom || 0),
+        };
+      })()`);
+      if (clean4CardsSnap.radarHeight === 0 && clean4CardsSnap.cardCount === 4) {
+        break;
+      }
+      await wait(60);
+    }
+    assert.equal(clean4CardsSnap.radarHeight, 0, "无闭环告警时雷达条必须占 0px");
+    assert.equal(clean4CardsSnap.steerHeight, 0, "自动预填态微调栏必须占 0px");
+    assert.equal(clean4CardsSnap.cardCount, 4);
+    assert.ok(
+      clean4CardsSnap.lastCardBottom <= clean4CardsSnap.areaBottom + 1,
+      `380x680 干净态全部 4 张候选卡必须完整露出在首屏视口内 (lastCardBottom=${clean4CardsSnap.lastCardBottom}, areaBottom=${clean4CardsSnap.areaBottom})`
+    );
+
+    // 恢复 warn 雷达用于后续 2.5s 轮询零重建校验
+    mockLocalRadar = savedInitialRadar;
+    await evalIframe(`document.dispatchEvent(new Event("visibilitychange"));`);
+    for (let i = 0; i < 30; i++) {
+      const restored = await evalIframe(
+        `Boolean(document.getElementById("radar-badge")?.textContent === "未跑测")`
+      );
+      if (restored) break;
+      await wait(60);
+    }
+
+    // 物理防闪烁验证：跨越真实 2.5s 自动轮询，卡片、#radar-strip、#steer-bar、#memory-drawer 与 #persona-rules-list DOM 节点均零重建
     await evalIframe(`document.getElementById("memory-badge").click();`);
     for (let i = 0; i < 30; i++) {
       const memReady = await evalIframe(
@@ -1035,11 +1276,42 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
       if (memReady) break;
       await wait(50);
     }
+
+    // 切换到「已提炼 3/12」页签，核对安全边界灰字提示，并在该页签下跨越真实 2.5s pollOnce 检验零 DOM 重建
+    await evalIframe(`document.getElementById("tab-persona-rules").click();`);
+    let rulesTabSnap = null;
+    for (let i = 0; i < 30; i++) {
+      rulesTabSnap = await evalIframe(`(() => {
+        const panel = document.getElementById("persona-rules-panel");
+        const tabBtn = document.getElementById("tab-persona-rules");
+        const note = document.querySelector(".persona-rules-note")?.textContent || "";
+        const items = [...document.querySelectorAll("#persona-rules-list .persona-rule-item")];
+        return {
+          panelHidden: panel?.hidden ?? true,
+          tabActive: tabBtn?.classList.contains("active") || false,
+          tabText: tabBtn?.textContent || "",
+          note,
+          count: items.length,
+          firstId: items[0]?.dataset.id || "",
+        };
+      })()`);
+      if (!rulesTabSnap.panelHidden && rulesTabSnap.count === 3) break;
+      await wait(50);
+    }
+    assert.equal(rulesTabSnap.panelHidden, false, "点击 #tab-persona-rules 应展示已提炼规则面板");
+    assert.equal(rulesTabSnap.tabActive, true);
+    assert.equal(rulesTabSnap.tabText, "已提炼 3/12");
+    assert.ok(
+      rulesTabSnap.note.includes("仅管理末尾蒸馏小节"),
+      `已提炼页签应显示安全范围说明: ${rulesTabSnap.note}`
+    );
+
     await evalIframe(`(() => {
       document.querySelectorAll(".card")[0].__stableToken = "keep_alive";
       document.getElementById("radar-badge").__radarStable = "keep_radar";
       document.querySelector('#steer-bar .steer-chip[data-action="shorter"]').__steerStable = "keep_steer";
-      document.querySelector("#memory-list .memory-item").__memStable = "keep_drawer_poll";
+      document.getElementById("memory-drawer").__drawerStable = "keep_drawer_shell";
+      document.querySelector("#persona-rules-list .persona-rule-item").__personaRuleStable = "keep_persona_rule";
     })()`);
     const beforePolls = await evalHost(
       "window.__e2e.toolCalls.filter(c => c.name === 'app_poll_state').length"
@@ -1053,13 +1325,57 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
       cardToken: document.querySelectorAll(".card")[0]?.__stableToken || "",
       radarToken: document.getElementById("radar-badge")?.__radarStable || "",
       steerToken: document.querySelector('#steer-bar .steer-chip[data-action="shorter"]')?.__steerStable || "",
-      memToken: document.querySelector("#memory-list .memory-item")?.__memStable || "",
+      drawerToken: document.getElementById("memory-drawer")?.__drawerStable || "",
+      personaRuleToken: document.querySelector("#persona-rules-list .persona-rule-item")?.__personaRuleStable || "",
     })`);
     assert.equal(pollStableSnap.cardToken, "keep_alive");
     assert.equal(pollStableSnap.radarToken, "keep_radar", "2.5s pollOnce 不得重建 #radar-strip DOM");
     assert.equal(pollStableSnap.steerToken, "keep_steer", "2.5s pollOnce 不得重建 #steer-bar DOM");
-    assert.equal(pollStableSnap.memToken, "keep_drawer_poll", "2.5s pollOnce 不得重建 #memory-drawer DOM");
+    assert.equal(pollStableSnap.drawerToken, "keep_drawer_shell", "2.5s pollOnce 不得重建 #memory-drawer DOM");
+    assert.equal(pollStableSnap.personaRuleToken, "keep_persona_rule", "2.5s pollOnce 不得重建 #persona-rules-list DOM");
+
+    // P1-3：在「已提炼 3/12」页签点 ✕ 删除 1 条规则（带延迟），飞行中途来回切页签 samples -> persona_rules，验证删除响应绝不被丢弃且正确更新为「已提炼 2/12」
+    deletePersonaRuleDelayMs = 240;
+    await evalIframe(`document.querySelector('#persona-rules-list .persona-rule-item[data-id="pr_seed_2"] .mem-icon-btn.del').click();`);
+    await wait(50);
+    await evalIframe(`document.getElementById("tab-mem-samples").click();`);
+    await wait(30);
+    await evalIframe(`document.getElementById("tab-persona-rules").click();`);
+    let afterDelRuleSnap = null;
+    for (let i = 0; i < 40; i++) {
+      afterDelRuleSnap = await evalIframe(`({
+        tabText: document.getElementById("tab-persona-rules")?.textContent || "",
+        ids: [...document.querySelectorAll("#persona-rules-list .persona-rule-item")].map(el => el.dataset.id),
+      })`);
+      if (afterDelRuleSnap.ids.length === 2 && afterDelRuleSnap.tabText === "已提炼 2/12") {
+        break;
+      }
+      await wait(50);
+    }
+    deletePersonaRuleDelayMs = 0;
+    assert.equal(afterDelRuleSnap.tabText, "已提炼 2/12", "P1-3: 飞行中切页签不得丢弃删除结果");
+    assert.deepEqual(afterDelRuleSnap.ids, ["pr_seed_1", "pr_seed_3"]);
+    const delPersonaRuleCall = await evalHost(
+      "window.__e2e.toolCalls.find(c => c.name === 'app_manage_persona_rules' && c.args?.action === 'delete' && c.args?.id === 'pr_seed_2') || null"
+    );
+    assert.ok(delPersonaRuleCall, "点击规则 ✕ 应调用 app_manage_persona_rules(delete)");
+
+    // 切回「记忆样本」页签并关闭抽屉
+    await evalIframe(`document.getElementById("tab-mem-samples").click();`);
     await evalIframe(`document.getElementById("btn-close-memory").click();`);
+
+    // 验证点击 #composer-input 主动聚焦展开按需 #steer-bar
+    const steerOnInputClick = await evalIframe(`(() => {
+      const input = document.getElementById("composer-input");
+      input.focus();
+      input.click();
+      return {
+        visible: document.getElementById("steer-bar").classList.contains("visible"),
+        height: Math.round(document.getElementById("steer-bar").getBoundingClientRect().height),
+      };
+    })()`);
+    assert.equal(steerOnInputClick.visible, true, "点击/聚焦 #composer-input 应按需展开 #steer-bar");
+    assert.ok(steerOnInputClick.height > 0);
 
     for (const expectedIdx of [1, 2, 3, 0]) {
       const snap = await evalIframe(`(() => {
@@ -1176,8 +1492,8 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
     await evalIframe(`document.querySelectorAll(".card")[0].click();`);
     mockLocalRadar = {
       severity: "info",
-      badge: "待拍板",
-      summary: "AI 结尾抛出待确认项，等你拍板方向",
+      badge: "待闭环",
+      summary: "任务清单仍有未完成步骤待推进",
       detail: "",
       source: "local",
       primaryFileLabel: "src/gemini.mjs",
@@ -1271,7 +1587,7 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
       summary: document.getElementById("radar-summary")?.textContent || "",
     })`);
     assert.equal(upgradedRadarSnap.isInfo, true);
-    assert.equal(upgradedRadarSnap.badge, "待拍板");
+    assert.equal(upgradedRadarSnap.badge, "待闭环");
     assert.equal(
       upgradedRadarSnap.summary,
       "优先确认降级策略再提交",
@@ -1373,7 +1689,7 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
     );
     assert.ok(delToolCall, "点击删除按钮应调用 app_manage_memory(delete)");
 
-    // v0.7.0 画像自蒸馏 E2E：补充样本至 >=10 -> #btn-distill 亮起启用 -> 展开勾选审查 -> 取消勾选第 2 条 -> 仅提交选中 2 条 -> 回到记忆列表并刷新统计
+    // v0.7.1 画像自蒸馏 E2E（含 .distill-overlap 只读提醒、超额禁用 #btn-apply-distill 与一键 #btn-goto-persona-rules 切到「已提炼」腾位）
     for (let sIdx = 1; sIdx <= 9; sIdx++) {
       mockMemories.push({
         id: `mem_distill_${sIdx}`,
@@ -1386,6 +1702,13 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
         userReply: `蒸馏测试样本 #${sIdx}：先贴真实单测输出再推进。`,
       });
     }
+    // 先把已提炼规则填充到 11/12（remainingDistillSlots = 1）验证超额护栏
+    for (let fIdx = 1; fIdx <= 9; fIdx++) {
+      mockPersonaRules.push({
+        id: `pr_cap_fill_${fIdx}`,
+        text: `既有已提炼占位规则 #${fIdx}：用于验证 11/12 超额护栏。`,
+      });
+    }
     await evalIframe(`document.dispatchEvent(new Event("visibilitychange"));`);
     let distillReadySnap = null;
     for (let i = 0; i < 30; i++) {
@@ -1393,14 +1716,92 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
         disabled: document.getElementById("btn-distill")?.disabled ?? true,
         btnSuggested: document.getElementById("btn-distill")?.classList.contains("suggested") || false,
         badgeSuggested: document.getElementById("memory-badge")?.classList.contains("suggested") || false,
+        tabText: document.getElementById("tab-persona-rules")?.textContent || "",
       })`);
-      if (!distillReadySnap.disabled && distillReadySnap.btnSuggested) break;
+      if (
+        !distillReadySnap.disabled &&
+        distillReadySnap.btnSuggested &&
+        distillReadySnap.tabText === "已提炼 11/12"
+      ) {
+        break;
+      }
       await wait(60);
     }
     assert.equal(distillReadySnap.disabled, false, "canDistill=true 时 #btn-distill 必须可点");
     assert.equal(distillReadySnap.btnSuggested, true);
     assert.equal(distillReadySnap.badgeSuggested, true);
+    assert.equal(distillReadySnap.tabText, "已提炼 11/12");
 
+    // 第 1 次进入蒸馏：3/3 勾选 > 剩余 1 槽位 -> 展示 .distill-overlap、禁用 #btn-apply-distill、显露 #btn-goto-persona-rules
+    await evalIframe(`document.getElementById("btn-distill").click();`);
+    let overCapDistillSnap = null;
+    for (let i = 0; i < 30; i++) {
+      overCapDistillSnap = await evalIframe(`(() => {
+        const boxes = [...document.querySelectorAll("#distill-body .distill-checkbox")];
+        return {
+          distillMode: document.getElementById("memory-drawer")?.classList.contains("distill-mode") || false,
+          panelHidden: document.getElementById("distill-panel")?.hidden ?? true,
+          tabsHidden: document.getElementById("memory-tabs")?.hidden ?? false,
+          boxCount: boxes.length,
+          overlapText: document.querySelector("#distill-body .distill-overlap")?.textContent || "",
+          metaText: document.getElementById("distill-meta")?.textContent || "",
+          metaWarn: document.getElementById("distill-meta")?.classList.contains("warn") || false,
+          applyDisabled: document.getElementById("btn-apply-distill")?.disabled ?? false,
+          gotoHidden: document.getElementById("btn-goto-persona-rules")?.hidden ?? true,
+        };
+      })()`);
+      if (!overCapDistillSnap.panelHidden && overCapDistillSnap.boxCount === 3) break;
+      await wait(60);
+    }
+    assert.equal(overCapDistillSnap.distillMode, true);
+    assert.equal(overCapDistillSnap.tabsHidden, true, "进入蒸馏模式时应隐藏 #memory-tabs");
+    assert.ok(
+      overCapDistillSnap.overlapText.includes("⚠ 与既有“先只读核查真实日志”规则接近"),
+      `v0.7.1 应渲染只读 .distill-overlap 提示: ${overCapDistillSnap.overlapText}`
+    );
+    assert.equal(
+      overCapDistillSnap.applyDisabled,
+      true,
+      "selectedCount(3) > remainingDistillSlots(1) 时必须禁用 #btn-apply-distill"
+    );
+    assert.equal(overCapDistillSnap.metaWarn, true);
+    assert.equal(overCapDistillSnap.gotoHidden, false, "超额时应显露 #btn-goto-persona-rules");
+
+    // 点击 #btn-goto-persona-rules 一键切到「已提炼」页签并删除 2 条腾位（11 -> 9）
+    await evalIframe(`document.getElementById("btn-goto-persona-rules").click();`);
+    let gotoRulesSnap = null;
+    for (let i = 0; i < 30; i++) {
+      gotoRulesSnap = await evalIframe(`({
+        panelHidden: document.getElementById("persona-rules-panel")?.hidden ?? true,
+        distillHidden: document.getElementById("distill-panel")?.hidden ?? false,
+        tabActive: document.getElementById("tab-persona-rules")?.classList.contains("active") || false,
+        count: document.querySelectorAll("#persona-rules-list .persona-rule-item").length,
+      })`);
+      if (!gotoRulesSnap.panelHidden && gotoRulesSnap.count === 11) break;
+      await wait(60);
+    }
+    assert.equal(gotoRulesSnap.panelHidden, false, "点击 #btn-goto-persona-rules 必须直接切到已提炼规则页签");
+    assert.equal(gotoRulesSnap.distillHidden, true);
+    assert.equal(gotoRulesSnap.tabActive, true);
+
+    for (const delId of ["pr_cap_fill_8", "pr_cap_fill_9"]) {
+      await evalIframe(
+        `document.querySelector('#persona-rules-list .persona-rule-item[data-id="${delId}"] .mem-icon-btn.del').click();`
+      );
+      for (let i = 0; i < 30; i++) {
+        const stillThere = await evalIframe(
+          `Boolean(document.querySelector('#persona-rules-list .persona-rule-item[data-id="${delId}"]'))`
+        );
+        if (!stillThere) break;
+        await wait(50);
+      }
+    }
+    assert.equal(
+      await evalIframe(`document.getElementById("tab-persona-rules")?.textContent || ""`),
+      "已提炼 9/12"
+    );
+
+    // 腾出 3 个空位后再进蒸馏：3/3 <= 3 槽位，按钮可用
     await evalIframe(`document.getElementById("btn-distill").click();`);
     let distillViewSnap = null;
     for (let i = 0; i < 30; i++) {
@@ -1414,6 +1815,7 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
           allChecked: boxes.length > 0 && boxes.every((b) => b.checked),
           metaText: document.getElementById("distill-meta")?.textContent || "",
           applyDisabled: document.getElementById("btn-apply-distill")?.disabled ?? true,
+          gotoHidden: document.getElementById("btn-goto-persona-rules")?.hidden ?? false,
         };
       })()`);
       if (!distillViewSnap.panelHidden && distillViewSnap.boxCount === 3) break;
@@ -1424,25 +1826,30 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
     assert.equal(distillViewSnap.listHidden, true);
     assert.equal(distillViewSnap.boxCount, 3);
     assert.equal(distillViewSnap.allChecked, true);
-    assert.ok(distillViewSnap.metaText.includes("已选 3/3 条"));
+    assert.ok(distillViewSnap.metaText.includes("已选 3/3 · 上限 9/12"));
     assert.equal(distillViewSnap.applyDisabled, false);
+    assert.equal(distillViewSnap.gotoHidden, true);
 
     // P1-6 视口防裁剪校验：380x680 下即使 #memory-drawer.distill-mode 与 #upgrade-banner/#guard-banner/#radar-strip/#steer-bar 全开，.keypad-section 底部仍 <= 680px
     const stressLayoutSnap = await evalIframe(`(() => {
       const up = document.getElementById("upgrade-banner");
       const gd = document.getElementById("guard-banner");
+      const st = document.getElementById("steer-bar");
       const upPrev = up.classList.contains("visible");
       const gdPrev = gd.classList.contains("visible");
+      const stPrev = st.classList.contains("visible");
       const upTextPrev = document.getElementById("upgrade-text").textContent;
       const gdTextPrev = document.getElementById("guard-text").textContent;
       up.classList.add("visible");
       document.getElementById("upgrade-text").textContent = "✨ 4 Hydrogen 深度版已就绪";
       gd.classList.add("visible");
       document.getElementById("guard-text").textContent = "当前预览的是另一对话，防误发已暂停直发。";
+      st.classList.add("visible");
       const rect = document.querySelector(".keypad-section").getBoundingClientRect();
       const shellH = window.innerHeight;
       if (!upPrev) up.classList.remove("visible");
       if (!gdPrev) gd.classList.remove("visible");
+      if (!stPrev) st.classList.remove("visible");
       document.getElementById("upgrade-text").textContent = upTextPrev;
       document.getElementById("guard-text").textContent = gdTextPrev;
       return {
@@ -1463,11 +1870,23 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
       box2.dispatchEvent(new Event("change", { bubbles: true }));
       return document.getElementById("distill-meta")?.textContent || "";
     })()`);
-    assert.ok(afterUncheckMeta.includes("已选 2/3 条"));
+    assert.ok(afterUncheckMeta.includes("已选 2/3 · 上限 9/12"));
 
-    applyDistillDelayMs = 260;
+    applyDistillDelayMs = 280;
     await evalIframe(`document.getElementById("btn-apply-distill").click();`);
-    await wait(50);
+    await wait(40);
+    // P2-2：distillApplyInFlight 期间按 Escape 不得关闭蒸馏视图或暴露页签
+    const escDuringApplySnap = await evalIframe(`(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      return {
+        distillMode: document.getElementById("memory-drawer")?.classList.contains("distill-mode") || false,
+        panelHidden: document.getElementById("distill-panel")?.hidden ?? true,
+        tabsHidden: document.getElementById("memory-tabs")?.hidden ?? false,
+      };
+    })()`);
+    assert.equal(escDuringApplySnap.distillMode, true, "P2-2: distillApplyInFlight 期间按 Escape 不得退出蒸馏模式");
+    assert.equal(escDuringApplySnap.panelHidden, false, "P2-2: distillApplyInFlight 期间按 Escape 不得隐藏 #distill-panel");
+    assert.equal(escDuringApplySnap.tabsHidden, true, "P2-2: distillApplyInFlight 期间按 Escape 不得暴露 #memory-tabs");
     // 飞行中途主动关闭抽屉（复现 P1-7 竞态）
     await evalIframe(`document.getElementById("btn-close-memory").click();`);
     assert.equal(
@@ -1649,6 +2068,7 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
     assert.ok(expandCall, "应调用 app_predict_next 并传入 draftHint");
 
     // 顶栏模型切换 -> 调 app_save_prefs 并用新模型重新预测
+    const beforeSelectorToolIdx = await evalHost("window.__e2e.toolCalls.length");
     await evalIframe(`(() => {
       const ms = document.getElementById("model-select");
       ms.value = "gemini-3-flash-preview";
@@ -1783,7 +2203,7 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
 
     // P1-2 + P2-1 E2E：验证选择器切换均传 forceRefresh: false 复用缓存；且在专业润色草稿卡片展示时切 #length-select 与 #chk-dual-track 后跨 >2700ms 真实 pollOnce 周期绝不被自动双轨冲掉
     const selectorPredictCalls = await evalHost(
-      `window.__e2e.toolCalls.filter(c => c.name === 'app_predict_next' && c.args?.track === 'default' && !c.args?.draftHint)`
+      `window.__e2e.toolCalls.slice(${beforeSelectorToolIdx}).filter(c => c.name === 'app_predict_next' && c.args?.track === 'default' && !c.args?.draftHint)`
     );
     assert.ok(
       selectorPredictCalls.length >= 3,
@@ -1992,7 +2412,7 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
     }
     assert.equal(keyLabel, "跑单测", "保存常用语后键盘按钮应即时更新");
 
-    // Ctrl+Enter 直发
+    // Ctrl+Enter 直发（且发送后 #steer-bar 必须重新收起为 0px）
     const beforeCtrlEnterCount = (await evalHost("window.__e2e.sentMessages")).length;
     await evalIframe(`(() => {
       const input = document.getElementById("composer-input");
@@ -2009,6 +2429,12 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
     }
     assert.equal(sentMsgs.length, beforeCtrlEnterCount + 1);
     assert.equal(sentMsgs[sentMsgs.length - 1]?.content?.[0]?.text, "CtrlEnter直发");
+    const steerAfterSend = await evalIframe(`({
+      visible: document.getElementById("steer-bar")?.classList.contains("visible") || false,
+      height: Math.round(document.getElementById("steer-bar")?.getBoundingClientRect().height || 0),
+    })`);
+    assert.equal(steerAfterSend.visible, false, "v0.7.1: 发送后 #steer-bar 必须收起隐藏");
+    assert.equal(steerAfterSend.height, 0);
 
     // P1-3 E2E (A)：双轨 deep 飞行中主对话收到新消息变为 turnStatus="running" (latestReadyPlannerStepIndex=null) -> 立即取消飞行中的 deep，延迟到达后绝不覆写卡片或弹横幅
     extraDeepDelayMs = 600;
@@ -2249,7 +2675,7 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
 
     assert.equal(exceptions.length, 0, exceptions.join("\n"));
     console.log(
-      `[browser-e2e] 通过（v0.7.0 离线夹具）: ${path.basename(browserPath)} | 0 异常 | 0ms雷达+fileView+融合升级 | 微调条+撤回+竞态丢弃 | 记忆蒸馏勾选落盘 | 2.5s轮询零重建 | 真双轨+交互锁 | 防串台安全回退正常`
+      `[browser-e2e] 通过（v0.7.1 离线夹具）: ${path.basename(browserPath)} | 0 异常 | 按需微调栏+干净首屏4卡 | 长路径固定↗+冷却绕过状态栏不截断 | 抽屉双页签已提炼规则管理+超额护栏 | 2.5s轮询零重建 | 真双轨+交互锁 | 防串台安全回退正常`
     );
   } finally {
     iframeCdp?.close();
@@ -2259,6 +2685,7 @@ test("6. 跨平台沙箱 iframe E2E（离线夹具）：严格 CSP 握手、双�
     } catch {
       // ignore
     }
+    server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(brainDir, { recursive: true, force: true });
     await wait(200);

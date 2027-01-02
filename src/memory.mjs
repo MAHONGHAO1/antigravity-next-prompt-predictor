@@ -196,15 +196,66 @@ export function computeTextSimilarity(a, b) {
   return computeSetJaccard(extractBigrams(cleanA), extractBigrams(cleanB));
 }
 
-/**
- * 过滤明显不适合沉淀为对话风格记忆的内容（纯超长日志、代码转储、URL 粘贴）
- */
-function isGoodMemoryReply(text) {
+const BARE_SLASH_COMMANDS_RE = /^(?:\/[a-z0-9_-]+(?:\s+|$))+$/i;
+const PASTED_CONFIG_BOILERPLATE_RE =
+  /^(?:Add a Streamable HTTP MCP server\b|Paste this into\b)/i;
+const SHORT_PREFIX_BOUNDARY_RE = /^(?:$|[\s,，。！？!?.;；:：、])/;
+const EDGE_PUNCT_RE =
+  /^[\s,，。！？!?.;；:：、"'“”‘’「」『』()（）【】[\]~～…—-]+|[\s,，。！？!?.;；:：、"'“”‘’「」『』()（）【】[\]~～…—-]+$/g;
+const LEADING_CLAUSE_SPLIT_RE = /[，,。！？!?.;；\n]/;
+const INTERROGATIVE_CHOICE_RE =
+  /(?:要不要|是不是|行不行|能不能|好不好|可不可以|对不对|有没有)/g;
+const NEGATION_POLARITY_RE =
+  /(?:不|别|没|勿|否|算了|\bno\b|\bnot\b|\bdon't\b|\bstop\b)/i;
+
+function extractLeadingClauseForMatch(text, maxChars = 16) {
   const s = String(text ?? "").trim();
+  if (!s) return "";
+  const limit = Math.max(16, Math.floor(Number(maxChars) || 16));
+  const firstMatch = s.match(LEADING_CLAUSE_SPLIT_RE);
+  if (!firstMatch || typeof firstMatch.index !== "number") {
+    return s.slice(0, limit).trim();
+  }
+  const firstIdx = firstMatch.index;
+  if (firstIdx <= 3 && firstIdx + 1 < s.length) {
+    const rest = s.slice(firstIdx + 1);
+    const secondMatch = rest.match(LEADING_CLAUSE_SPLIT_RE);
+    const endIdx =
+      secondMatch && typeof secondMatch.index === "number"
+        ? firstIdx + 1 + secondMatch.index
+        : s.length;
+    return s.slice(0, Math.min(endIdx, limit)).trim();
+  }
+  return s.slice(0, Math.min(firstIdx, limit)).trim();
+}
+
+function hasNegationPolarity(text) {
+  const stripped = String(text ?? "").replace(INTERROGATIVE_CHOICE_RE, "");
+  return NEGATION_POLARITY_RE.test(stripped);
+}
+
+/**
+ * 统一剥离开头 @[Quote] 引用前缀（支持嵌套重复）并裁剪空白
+ */
+export function normalizeMemoryReplyText(text) {
+  let s = String(text ?? "").trim();
+  while (/^@\[Quote\]/i.test(s)) {
+    s = s.replace(/^@\[Quote\]\s*/i, "").trim();
+  }
+  return s;
+}
+
+/**
+ * 过滤明显不适合沉淀为对话风格记忆的内容（纯空引用、纯斜杠命令、外部粘贴配置样板、超长日志、代码转储、URL）
+ */
+export function isGoodMemoryReply(text) {
+  const s = normalizeMemoryReplyText(text);
   if (s.length < 2 || s.length > 320) return false;
   if (s.includes("```")) return false;
   if (/^https?:\/\/\S+$/i.test(s)) return false;
   if (/^(?:PS\s|Traceback|Error:|at\s+\S+\s+\()/i.test(s)) return false;
+  if (BARE_SLASH_COMMANDS_RE.test(s)) return false;
+  if (PASTED_CONFIG_BOILERPLATE_RE.test(s)) return false;
   return true;
 }
 
@@ -332,7 +383,11 @@ export function recordStyleMemory(
   } = {}
 ) {
   if (!memoryPath) return { recorded: false, stats: computeMemoryStats(memoryPath) };
-  const cleanReply = cleanMemoryField(userReply, 260);
+  const normalizedReply = normalizeMemoryReplyText(userReply);
+  if (!isGoodMemoryReply(normalizedReply)) {
+    return { recorded: false, stats: computeMemoryStats(memoryPath) };
+  }
+  const cleanReply = cleanMemoryField(normalizedReply, 260);
   if (!isGoodMemoryReply(cleanReply)) {
     return { recorded: false, stats: computeMemoryStats(memoryPath) };
   }
@@ -505,14 +560,14 @@ export function listStyleMemoryEntries(
  * 评估一次真实发出文本相对于预测候选的命中类型（exact_hit / edited_hit / self_written）
  */
 export function classifyOutcomeAgainstCandidates(userReply, candidates = []) {
-  const clean = String(userReply ?? "").trim();
+  const clean = normalizeMemoryReplyText(userReply);
   if (!clean || !Array.isArray(candidates) || candidates.length === 0) {
     return { outcome: "self_written", matchedIndex: -1 };
   }
 
   const lower = clean.toLowerCase();
   for (let i = 0; i < candidates.length; i++) {
-    const cText = String(candidates[i]?.text ?? "").trim();
+    const cText = normalizeMemoryReplyText(candidates[i]?.text ?? "");
     if (cText && cText.toLowerCase() === lower) {
       return { outcome: "exact_hit", matchedIndex: i };
     }
@@ -530,6 +585,52 @@ export function classifyOutcomeAgainstCandidates(userReply, candidates = []) {
   if (bestSim >= 0.45) {
     return { outcome: "edited_hit", matchedIndex: bestIdx };
   }
+
+  const strippedClean = clean.replace(EDGE_PUNCT_RE, "").trim();
+  if (strippedClean.length >= 2 && strippedClean.length <= 12) {
+    const strippedLower = strippedClean.toLowerCase();
+    const isSingleAsciiWord = /^[a-z0-9]+$/i.test(strippedClean);
+    const cleanBigrams =
+      strippedClean.length >= 4 && !isSingleAsciiWord
+        ? extractBigrams(strippedClean)
+        : null;
+    const replyNegation = hasNegationPolarity(strippedClean);
+    const clauseMaxChars = Math.max(strippedClean.length * 2, 16);
+
+    for (let i = 0; i < candidates.length; i++) {
+      const cText = normalizeMemoryReplyText(candidates[i]?.text ?? "");
+      if (!cText) continue;
+      const cStripped = cText.replace(EDGE_PUNCT_RE, "").trim();
+      const cLower = (cStripped || cText).toLowerCase();
+      if (
+        cLower.startsWith(strippedLower) &&
+        SHORT_PREFIX_BOUNDARY_RE.test(cLower.slice(strippedLower.length))
+      ) {
+        return { outcome: "edited_hit", matchedIndex: i };
+      }
+      if (cleanBigrams && cleanBigrams.size >= 3) {
+        const leadingClause = extractLeadingClauseForMatch(
+          cText,
+          clauseMaxChars
+        );
+        if (!leadingClause) continue;
+        if (hasNegationPolarity(leadingClause) !== replyNegation) {
+          continue;
+        }
+        const candBigrams = extractBigrams(leadingClause);
+        if (candBigrams.size > 0) {
+          let covered = 0;
+          for (const g of cleanBigrams) {
+            if (candBigrams.has(g)) covered += 1;
+          }
+          if (covered / cleanBigrams.size >= 0.8) {
+            return { outcome: "edited_hit", matchedIndex: i };
+          }
+        }
+      }
+    }
+  }
+
   return { outcome: "self_written", matchedIndex: -1 };
 }
 

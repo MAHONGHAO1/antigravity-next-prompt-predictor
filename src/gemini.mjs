@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import { DEFAULT_BRAIN_DIR, getTranscriptPath } from "./conversations.mjs";
 import {
   DEFAULT_TEMPLATE_PERSONA_PATH,
+  buildPersonaContextForDistill,
   ensurePersonaFile,
   filterNovelPersonaRules,
 } from "./persona.mjs";
@@ -22,6 +23,8 @@ import {
   classifyOutcomeAgainstCandidates,
   computeMemoryStats,
   getStyleMemoryMtimeMs,
+  isGoodMemoryReply,
+  normalizeMemoryReplyText,
   recordStyleMemory,
   resolveMemoryPath,
   retrieveRelevantMemory,
@@ -144,6 +147,32 @@ const THINKING_BUDGETS = {
   high: { maxOutputTokens: 8192, primaryMs: 19_000, finalMs: 28_000 },
 };
 
+const FLAGSHIP_SLOW_MODELS = new Set(["gemini-4-neon", "gemini-4-carbon"]);
+
+const FLAGSHIP_SLOW_TIMEOUT_BUDGETS = {
+  minimal: { primaryMs: 7_000, finalMs: 11_000 },
+  low: { primaryMs: 15_000, finalMs: 20_000 },
+  medium: { primaryMs: 22_000, finalMs: 28_000 },
+  high: { primaryMs: 28_000, finalMs: 36_000 },
+};
+
+/**
+ * 按模型档位与有效思考深度解析单次请求超时预算（旗舰深思模型放宽，常规模型保持低延迟熔断）
+ */
+export function resolveAttemptTimeoutMs(
+  modelId,
+  effectiveThinking = DEFAULT_THINKING_LEVEL,
+  hasMore = true
+) {
+  const normalizedModel = String(modelId || "").trim();
+  const normalizedThinking = normalizeThinkingLevel(effectiveThinking);
+  const table = FLAGSHIP_SLOW_MODELS.has(normalizedModel)
+    ? FLAGSHIP_SLOW_TIMEOUT_BUDGETS
+    : THINKING_BUDGETS;
+  const budget = table[normalizedThinking] || table.medium;
+  return hasMore ? budget.primaryMs : budget.finalMs;
+}
+
 const PROXY_CONNECT_TIMEOUT_MS = 2000;
 const INTERACTIONS_API_REVISION = "2026-05-20";
 const RETRYABLE_STATUS_CODES = new Set([404, 408, 429, 500, 502, 503, 504]);
@@ -258,6 +287,7 @@ const DISTILL_JSON_SCHEMA = {
           title: { type: "string" },
           rule: { type: "string" },
           evidence: { type: "string" },
+          overlapHint: { type: "string" },
         },
         required: ["title", "rule", "evidence"],
       },
@@ -800,7 +830,7 @@ function stripLegacyFixedSlots(personaPrompt) {
     .trim();
 }
 
-function buildAttemptCascade(requestedModel) {
+export function buildAttemptCascade(requestedModel) {
   const rawModel = String(requestedModel || "").trim() || GEMINI_MODEL;
   const model =
     rawModel === "gemini-helium"
@@ -809,6 +839,11 @@ function buildAttemptCascade(requestedModel) {
         ? "gemini-3.1-flash-lite"
         : rawModel;
 
+  const g4N = {
+    model: "gemini-4-neon",
+    api: "generateContent",
+    supportsThinking: true,
+  };
   const g4H = {
     model: "gemini-4-hydrogen",
     api: "generateContent",
@@ -856,6 +891,7 @@ function buildAttemptCascade(requestedModel) {
   } else if (model === "gemini-4-neon") {
     raw = [
       { model: "gemini-4-neon", api: "interactions", supportsThinking: true },
+      g4N,
       g4H,
       g38F,
       g35FL,
@@ -1061,11 +1097,11 @@ async function executeGeminiCascade({
       typeof primaryTimeoutMsOverride === "number" &&
       primaryTimeoutMsOverride > 0
         ? primaryTimeoutMsOverride
-        : attemptBudget.primaryMs;
+        : resolveAttemptTimeoutMs(attempt.model, effectiveThinking, true);
     const finalMs =
       typeof finalTimeoutMsOverride === "number" && finalTimeoutMsOverride > 0
         ? finalTimeoutMsOverride
-        : attemptBudget.finalMs;
+        : resolveAttemptTimeoutMs(attempt.model, effectiveThinking, false);
     const attemptTimeoutMs = hasMore ? primaryMs : finalMs;
 
     const reqSpec =
@@ -1321,11 +1357,16 @@ function buildExecutionSignalsBlock(signals, gitState = null) {
     if (Array.isArray(signals.toolKinds) && signals.toolKinds.length > 0) {
       lines.push(`本轮动作类型：${signals.toolKinds.join(" / ")}`);
     }
-    if (Array.isArray(signals.editedFiles) && signals.editedFiles.length > 0) {
+    const verifiableEdited = Array.isArray(signals.verifiableEditedFiles)
+      ? signals.verifiableEditedFiles
+      : Array.isArray(signals.editedFiles)
+        ? signals.editedFiles
+        : [];
+    if (verifiableEdited.length > 0) {
       lines.push(
         signals.ranVerifyCommand
           ? "验证状态：本轮已执行测试或构建验证命令。"
-          : "验证状态：本轮修改了文件，但尚未见测试或构建验证命令。"
+          : "验证状态：本轮修改了代码/配置文件，但尚未见测试或构建验证命令。"
       );
     } else if (signals.ranVerifyCommand) {
       lines.push("验证状态：本轮已执行测试或构建验证命令。");
@@ -1366,7 +1407,8 @@ function formatMemoryFewShots(entries) {
 function detectPassiveUserTurnFeedback(
   memoryPath,
   conversationId,
-  extracted
+  extracted,
+  quickPhrases = []
 ) {
   if (!memoryPath || !conversationId) return;
   const prevPred = lastPredictionByConv.get(conversationId);
@@ -1395,12 +1437,30 @@ function detectPassiveUserTurnFeedback(
 
   if (!matchedTurn) return;
   const newUserStep = matchedTurn.userStepIndex;
-  const newUserText = String(matchedTurn.userText || "").trim();
-  if (!newUserText || prevPred.observedUserStepIndex === newUserStep) return;
+  if (prevPred.observedUserStepIndex === newUserStep) return;
+
+  const normalizedReply = normalizeMemoryReplyText(matchedTurn.userText || "");
+  if (!normalizedReply) {
+    prevPred.observedUserStepIndex = newUserStep;
+    return;
+  }
+
+  const lowerNormalized = normalizedReply.toLowerCase();
+  const matchedQuickPhrase =
+    Array.isArray(quickPhrases) &&
+    quickPhrases.some((p) => {
+      const pText = normalizeMemoryReplyText(p?.text || "");
+      return Boolean(pText) && pText.toLowerCase() === lowerNormalized;
+    });
+
+  if (matchedQuickPhrase || !isGoodMemoryReply(normalizedReply)) {
+    prevPred.observedUserStepIndex = newUserStep;
+    return;
+  }
 
   prevPred.observedUserStepIndex = newUserStep;
   const { outcome } = classifyOutcomeAgainstCandidates(
-    newUserText,
+    normalizedReply,
     prevPred.candidates
   );
   try {
@@ -1409,7 +1469,7 @@ function detectPassiveUserTurnFeedback(
       stepIndex: newUserStep,
       outcome,
       aiHook: prevPred.aiClosingHook || "",
-      userReply: newUserText,
+      userReply: normalizedReply,
       predictedTop1: prevPred.candidates?.[0]?.text || "",
       scene: prevPred.scene || "",
       domains: prevPred.domains || [],
@@ -1499,6 +1559,7 @@ export async function predictNextSentences({
     executionSignals: {
       touchedFiles: [],
       editedFiles: [],
+      verifiableEditedFiles: [],
       toolKinds: [],
       hadToolError: false,
       hasPendingSteps: false,
@@ -1516,7 +1577,12 @@ export async function predictNextSentences({
       maxCharsPerMessage: MAX_CHARS_PER_MESSAGE,
     });
     summary = inspectTranscriptSummary(transcriptPath);
-    detectPassiveUserTurnFeedback(effectiveMemoryPath, cleanConvId, extracted);
+    detectPassiveUserTurnFeedback(
+      effectiveMemoryPath,
+      cleanConvId,
+      extracted,
+      quickPhrases
+    );
   }
 
   if (extracted.turns.length === 0 && !trimmedDraft) {
@@ -2049,12 +2115,14 @@ export async function distillPersonaSuggestions({
   const systemInstruction =
     "你是个人沟通画像提炼助手。请基于用户历史真实发送/改写对比样本与当前画像正文，提炼 2～4 条具体、可执行、且当前画像中尚未覆盖的新习惯规则。严禁输出空洞套话（如“保持专业/简明扼要”），严禁重复已有规则；若当前画像已充分覆盖，返回空数组 rules: []。";
 
+  const personaContext = buildPersonaContextForDistill(personaText, 4200);
   const userPrompt =
-    `<current_persona>\n${personaText.slice(0, 4000)}\n</current_persona>\n\n` +
+    `<current_persona>\n${personaContext}\n</current_persona>\n\n` +
     `<memory_samples count="${samples.length}">\n${sampleLines.join("\n")}\n</memory_samples>\n\n` +
-    `请输出 JSON（{"rules": [{"title": "2~8字短标题", "rule": "10~65字可直接追加到画像中的具体习惯规则", "evidence": "简短说明来自哪些改写/亲写模式（<=45字）"}]}）：\n` +
+    `请输出 JSON（{"rules": [{"title": "2~8字短标题", "rule": "10~65字可直接追加到画像中的具体习惯规则", "evidence": "简短说明来自哪些改写/亲写模式（<=45字）", "overlapHint": "可选<=28字只读重叠提醒，无重叠留空"}]}）：\n` +
     `- 重点关注“原预测 vs 我实发”的改写差异、★黄金样本和亲写高频习惯。\n` +
     `- 每条 rule 必须是单行纯中文可执行规则，不带序号、项目符号或加粗。\n` +
+    `- 若某条建议与现有画像中某条习惯在意图上有重叠或边界需区分，可在可选字段 overlapHint 写一句 <=28 字只读提醒（绝不建议自动替换或删改既有画像）；无重叠则留空字符串。\n` +
     `- 最多 4 条，宁缺毋滥。`;
 
   const requestedModel = String(model || "").trim() || GEMINI_MODEL;
@@ -2088,10 +2156,19 @@ export async function distillPersonaSuggestions({
         .replace(/\s+/g, " ")
         .trim()
         .slice(0, 80);
+      const cleanOverlapHint = redactSecrets(String(item.overlapHint ?? ""), [
+        apiKey,
+      ])
+        .replace(/\r?\n+/g, " ")
+        .replace(/\*\*/g, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 45);
       return {
         title: cleanTitle,
         rule: String(item.rule ?? "").trim(),
         evidence: cleanEvidence,
+        overlapHint: cleanOverlapHint,
       };
     });
 
@@ -2104,6 +2181,7 @@ export async function distillPersonaSuggestions({
     title: item.title || `习惯规则 ${idx + 1}`,
     rule: item.rule,
     evidence: item.evidence || "",
+    overlapHint: item.overlapHint || "",
   }));
 
   const usedModel = usedAttempt.model;

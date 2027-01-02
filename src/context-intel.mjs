@@ -3,6 +3,10 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
+import {
+  isEphemeralScratchPath,
+  isPureDocOrStaticAsset,
+} from "./transcript.mjs";
 
 export const DOMAIN_DEFINITIONS = {
   engineering: {
@@ -313,8 +317,6 @@ export function formatWorkspaceGitLine(gitState) {
   return `工作区 Git 态势：${parts.join("，")}`;
 }
 
-const RADAR_DECISION_HOOK_RE =
-  /[？?]|要不要|是否|拍板|确认一下|选哪|A\s*还是\s*B|更倾向/i;
 const RADAR_SENSITIVE_FILE_RE =
   /(?:^\.env(?:\.|$)|credentials?|secrets?|id_rsa|id_ed25519|\.(?:pem|key|p12|pfx|kdbx)$|个人背景档案|token.*\.json$)/i;
 const RADAR_OS_USER_LOWER = (() => {
@@ -353,37 +355,60 @@ function deriveSafePrimaryFileLabel(rawAbsPath) {
   return leaf;
 }
 
-function resolvePrimaryRadarFile(executionSignals, editedFiles) {
+function resolvePrimaryRadarFile(
+  executionSignals,
+  verifiableEditedFiles = [],
+  editedFiles = []
+) {
   const rawUiPaths = Array.isArray(executionSignals?._editedRawPathsForUiOnly)
     ? executionSignals._editedRawPathsForUiOnly
     : [];
+  const validEntries = [];
   for (const raw of rawUiPaths) {
     if (typeof raw !== "string") continue;
     const trimmed = raw.trim();
     if (!trimmed || !path.isAbsolute(trimmed)) continue;
+    if (isEphemeralScratchPath(trimmed)) continue;
     const leaf = path.basename(trimmed);
     if (!leaf || RADAR_SENSITIVE_FILE_RE.test(leaf)) continue;
     try {
       const st = fs.statSync(trimmed);
       if (!st.isFile()) continue;
-      const normP = trimmed.replace(/\\/g, "/").toLowerCase();
-      const matchedLabel = editedFiles.find((f) => {
-        const normF = String(f || "").replace(/\\/g, "/").toLowerCase();
-        return Boolean(normF) && (normP.endsWith(`/${normF}`) || normP === normF);
-      });
-      return {
-        primaryFileLabel: matchedLabel || deriveSafePrimaryFileLabel(trimmed),
-        primaryFileUri: pathToFileURL(path.resolve(trimmed)).href,
-      };
+      validEntries.push(trimmed);
     } catch {
       // 文件不存在或不可读时继续检查下一条候选路径
     }
   }
-  return { primaryFileLabel: "", primaryFileUri: "" };
+  if (validEntries.length === 0) {
+    return { primaryFileLabel: "", primaryFileUri: "" };
+  }
+
+  const preferredRaw =
+    validEntries.find(
+      (p) => !isPureDocOrStaticAsset(p) && !isEphemeralScratchPath(p)
+    ) || validEntries[0];
+
+  const normP = preferredRaw.replace(/\\/g, "/").toLowerCase();
+  const labelPool =
+    verifiableEditedFiles.length > 0 ? verifiableEditedFiles : editedFiles;
+  const matchedLabel =
+    labelPool.find((f) => {
+      const normF = String(f || "").replace(/\\/g, "/").toLowerCase();
+      return Boolean(normF) && (normP.endsWith(`/${normF}`) || normP === normF);
+    }) ||
+    editedFiles.find((f) => {
+      const normF = String(f || "").replace(/\\/g, "/").toLowerCase();
+      return Boolean(normF) && (normP.endsWith(`/${normF}`) || normP === normF);
+    });
+
+  return {
+    primaryFileLabel: matchedLabel || deriveSafePrimaryFileLabel(preferredRaw),
+    primaryFileUri: pathToFileURL(path.resolve(preferredRaw)).href,
+  };
 }
 
 /**
- * 0ms 本地闭环雷达：基于执行信号、Git 态势与 AI 结尾钩子输出唯一 1 条客观诊断
+ * 0ms 本地高信噪比闭环雷达：仅在真有闭环事项时亮条，其余默认返回 null（0px 隐身）
  */
 export function buildLocalOpenLoopRadar({
   executionSignals = null,
@@ -391,6 +416,7 @@ export function buildLocalOpenLoopRadar({
   aiClosingHook = "",
   turnStatus = "ready",
 } = {}) {
+  void aiClosingHook;
   if (turnStatus === "empty") return null;
 
   const hadToolError = Boolean(executionSignals?.hadToolError);
@@ -399,9 +425,18 @@ export function buildLocalOpenLoopRadar({
         (f) => typeof f === "string" && f.trim()
       )
     : [];
+  const verifiableEditedFiles = Array.isArray(
+    executionSignals?.verifiableEditedFiles
+  )
+    ? executionSignals.verifiableEditedFiles.filter(
+        (f) => typeof f === "string" && f.trim()
+      )
+    : editedFiles.filter((f) => {
+        const norm = f.trim().replace(/\\/g, "/");
+        return !isPureDocOrStaticAsset(norm) && !/^scratch\//i.test(norm);
+      });
   const ranVerifyCommand = Boolean(executionSignals?.ranVerifyCommand);
   const hasPendingSteps = Boolean(executionSignals?.hasPendingSteps);
-  const hookText = String(aiClosingHook || "").trim();
   const dirtyCount = Number(gitState?.dirtyCount) || 0;
   const ahead = Number(gitState?.ahead) || 0;
 
@@ -410,17 +445,17 @@ export function buildLocalOpenLoopRadar({
     hit = {
       severity: "warn",
       badge: "有报错",
-      summary: "本轮工具执行出现异常，建议先核查根因或日志",
+      summary: "本轮末尾工具执行失败，建议先核查报错日志",
     };
   } else if (
     turnStatus === "ready" &&
-    editedFiles.length > 0 &&
+    verifiableEditedFiles.length > 0 &&
     !ranVerifyCommand
   ) {
     hit = {
       severity: "warn",
       badge: "未跑测",
-      summary: `本轮改了 ${editedFiles.length} 个文件，未见测试或构建验证`,
+      summary: `本轮改了 ${verifiableEditedFiles.length} 个代码/配置文件，未见测试或构建验证`,
     };
   } else if (hasPendingSteps) {
     hit = {
@@ -428,20 +463,14 @@ export function buildLocalOpenLoopRadar({
       badge: "待闭环",
       summary: "任务清单仍有未完成步骤待推进",
     };
-  } else if (turnStatus === "ready" && RADAR_DECISION_HOOK_RE.test(hookText)) {
-    hit = {
-      severity: "info",
-      badge: "待拍板",
-      summary: "AI 结尾抛出待确认项，等你拍板方向",
-    };
-  } else if (editedFiles.length > 0 && ranVerifyCommand) {
+  } else if (verifiableEditedFiles.length > 0 && ranVerifyCommand) {
     hit = {
       severity: "ok",
       badge: "已验证",
       summary:
         dirtyCount > 0
-          ? `改了 ${editedFiles.length} 个文件且已验证，工作区 ${dirtyCount} 处未提交`
-          : `本轮改了 ${editedFiles.length} 个文件且已执行验证`,
+          ? `改了 ${verifiableEditedFiles.length} 个代码文件且已验证，工作区 ${dirtyCount} 处未提交`
+          : `本轮改了 ${verifiableEditedFiles.length} 个代码文件且已执行验证`,
     };
   } else if (ahead > 0 && dirtyCount === 0) {
     hit = {
@@ -449,18 +478,13 @@ export function buildLocalOpenLoopRadar({
       badge: "待推送",
       summary: `工作区已干净，本地领先远端 ${ahead} 个提交`,
     };
-  } else if (editedFiles.length > 0) {
-    hit = {
-      severity: "ok",
-      badge: "已改动",
-      summary: `本轮修改了 ${editedFiles.length} 个文件`,
-    };
   }
 
   if (!hit) return null;
 
   const { primaryFileLabel, primaryFileUri } = resolvePrimaryRadarFile(
     executionSignals,
+    verifiableEditedFiles,
     editedFiles
   );
 

@@ -13,16 +13,21 @@ import {
   DISTILL_SECTION_HEADER,
   FAST_TRACK_MODEL,
   GEMINI_MODEL,
+  MAX_DISTILLED_PERSONA_RULES,
   MAX_MEMORY_ENTRIES,
   MAX_PINNED_ENTRIES,
   PROJECT_ROOT,
   STEER_ACTIONS,
   appendPersonaRules,
+  buildAttemptCascade,
   buildDialogueContextBlock,
   buildDomainOverlayBlock,
   buildLocalOpenLoopRadar,
+  buildPersonaContextForDistill,
+  classifyOutcomeAgainstCandidates,
   computeMemoryStats,
   createModelHealthTracker,
+  deleteDistilledPersonaRule,
   deleteStyleMemory,
   detectDialogueDomains,
   distillPersonaSuggestions,
@@ -37,15 +42,21 @@ import {
   inspectLatestTurnRadarInputs,
   inspectTranscriptSummary,
   inspectWorkspaceGitState,
+  isEphemeralScratchPath,
+  isGoodMemoryReply,
   isPathInsideDir,
+  isPureDocOrStaticAsset,
+  listDistilledPersonaRules,
   listStyleMemoryEntries,
   listTopLevelConversations,
   loadStyleMemory,
   loadUiPrefs,
   mergeOpenLoopRadar,
+  normalizeMemoryReplyText,
   predictNextSentences,
   recordStyleMemory,
   redactSecrets,
+  resolveAttemptTimeoutMs,
   resolveEffectiveThinkingLevel,
   resolveMemoryPath,
   resolveOutboundProxyUrl,
@@ -1100,20 +1111,23 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
     assert.equal(seenMeta[0].responseFormat?.schema?.type, "object");
     assert.equal(seenMeta[0].thinkingLevel, "high");
     assert.equal(seenMeta[0].maxTokens, 8192);
-    assert.equal(first.model, "gemini-4-hydrogen", "4-neon 429 应优先回退到 4-hydrogen 而不是 Flash-Lite");
+    assert.equal(seenMeta[1].model, "gemini-4-neon", "v0.7.1: 4-neon interactions 失败后应先尝试同模型 generateContent 备选");
+    assert.equal(seenMeta[1].api, "generateContent");
+    assert.equal(seenMeta[1].thinkingLevel, "HIGH");
+    assert.equal(first.model, "gemini-4-hydrogen", "4-neon 双协议均 429 应优先回退到 4-hydrogen 而不是 Flash-Lite");
     assert.equal(first.modelLabel, "4 Hydrogen");
     assert.equal(first.apiUsed, "generateContent");
     assert.equal(first.fallbackUsed, true);
     assert.equal(first.fallbackReason, "HTTP 429");
-    assert.equal(seenMeta[1].thinkingLevel, "HIGH");
+    assert.equal(seenMeta[2].thinkingLevel, "HIGH");
     assert.equal(first.candidates.length, 4);
     assert.equal(first.candidates[0].label, "★ 直接拍板");
     assert.equal(first.candidates[0].text, "按这个最小方案改，跑完贴输出。");
     assert.equal(first.fromCache, false);
-    assert.ok(seenPrompts[1].includes("<initial_goal>"));
-    assert.ok(seenPrompts[1].includes("<quick_keypad_phrases>"));
-    assert.ok(seenPrompts[1].includes("<thinking_focus>"));
-    assert.equal(callCount, 2);
+    assert.ok(seenPrompts[2].includes("<initial_goal>"));
+    assert.ok(seenPrompts[2].includes("<quick_keypad_phrases>"));
+    assert.ok(seenPrompts[2].includes("<thinking_focus>"));
+    assert.equal(callCount, 3);
 
     // 全部备用模型都返回 503 时，应返回友好中文提示而非原始 JSON
     await assert.rejects(
@@ -1151,7 +1165,7 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
       },
     });
     assert.equal(retryAfterFallback.fromCache, false, "降级结果绝不得命中缓存");
-    assert.equal(degradedRetryCalls, 2);
+    assert.equal(degradedRetryCalls, 3);
 
     // 非降级正常响应：同一请求模型与思考深度未强制刷新命中缓存，修改 quickPhrases 后失效
     const baseHealthyCalls = callCount;
@@ -1740,7 +1754,7 @@ test("3. 画像引导与 v0.2.0 自动升级、ui_prefs 持久化、场景自适
   }
 });
 
-test("4. 打包后 dist/server.cjs MCP stdio 握手、9 工具 <=64 字符、APP_ONLY 隔离、radar、lastDistilledAt 与 app_apply_persona_rules", async () => {
+test("4. 打包后 dist/server.cjs MCP stdio 握手、v0.7.1 10 工具 <=64 字符、APP_ONLY 隔离、radar、app_manage_persona_rules 与 12 条硬上限", async () => {
   const brainDir = createFixtureBrainDir();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "npp-mcp-data-"));
   const radarWorkDir = fs.mkdtempSync(path.join(os.tmpdir(), "npp-mcp-radar-"));
@@ -1792,7 +1806,7 @@ test("4. 打包后 dist/server.cjs MCP stdio 握手、9 工具 <=64 字符、APP
   );
 
   const client = new Client(
-    { name: "npp-offline-smoke", version: "0.7.0" },
+    { name: "npp-offline-smoke", version: "0.7.1" },
     { capabilities: {} }
   );
   const personaFile = path.join(dataDir, "persona_prompt.md");
@@ -1819,8 +1833,14 @@ test("4. 打包后 dist/server.cjs MCP stdio 握手、9 工具 <=64 字符、APP
 
   await client.connect(transport);
   try {
+    assert.equal(
+      client.getServerVersion()?.version,
+      "0.7.1",
+      "dist/server.cjs MCP 服务端版本应为 0.7.1"
+    );
+
     const toolsRes = await client.listTools();
-    assert.equal(toolsRes.tools.length, 9, "v0.7.0 应精确注册 9 个 MCP 工具");
+    assert.equal(toolsRes.tools.length, 10, "v0.7.1 应精确注册 10 个 MCP 工具");
     for (const t of toolsRes.tools) {
       const fullName = `mcp_next-prompt-predictor_app_${t.name}`;
       assert.ok(fullName.length <= 64, `工具全名超出 64 字符上限: ${fullName}`);
@@ -1841,6 +1861,7 @@ test("4. 打包后 dist/server.cjs MCP stdio 握手、9 工具 <=64 字符、APP
       "app_steer_prompt",
       "app_distill_persona",
       "app_apply_persona_rules",
+      "app_manage_persona_rules",
     ]) {
       const t = toolsRes.tools.find((x) => x.name === appToolName);
       assert.ok(t, `应注册工具 ${appToolName}`);
@@ -1865,6 +1886,9 @@ test("4. 打包后 dist/server.cjs MCP stdio 握手、9 工具 <=64 字符、APP
     assert.equal(openRes.structuredContent?.dualTrack, true);
     assert.equal(openRes.structuredContent?.fastTrackModel, FAST_TRACK_MODEL);
     assert.equal(openRes.structuredContent?.prefs?.quickPhrases?.length, 6);
+    assert.equal(openRes.structuredContent?.distilledRuleCount, 0);
+    assert.equal(openRes.structuredContent?.maxDistilledRules, MAX_DISTILLED_PERSONA_RULES);
+    assert.equal(openRes.structuredContent?.remainingDistillSlots, MAX_DISTILLED_PERSONA_RULES);
     assert.equal(
       typeof openRes.structuredContent?.memoryStats?.canDistill,
       "boolean"
@@ -1936,6 +1960,26 @@ test("4. 打包后 dist/server.cjs MCP stdio 握手、9 工具 <=64 字符、APP
     });
     assert.equal(Boolean(fbRes2.isError), false);
 
+    // P2-3：app_record_feedback 显式提交命中已配置 quickPhrases 且 self_written & !pinned 时必须跳过，不计入 miss
+    const fbQuickSkip = await client.callTool({
+      name: "app_record_feedback",
+      arguments: {
+        conversationId: FIXTURE_IDS.mainReady,
+        stepIndex: 13,
+        outcome: "self_written",
+        pinned: false,
+        aiHook: "是否运行全量回归？",
+        userReply: "跑一下全量测试。",
+      },
+    });
+    assert.equal(Boolean(fbQuickSkip.isError), false);
+    assert.equal(
+      fbQuickSkip.structuredContent?.recorded,
+      false,
+      "P2-3: 显式发送未修改常用语 (self_written & !pinned) 不得记入 style_memory"
+    );
+    assert.equal(fbQuickSkip.structuredContent?.memoryStats?.total, 2);
+
     const listMemRes = await client.callTool({
       name: "app_manage_memory",
       arguments: { action: "list" },
@@ -1971,7 +2015,7 @@ test("4. 打包后 dist/server.cjs MCP stdio 握手、9 工具 <=64 字符、APP
     assert.equal(delMemRes.structuredContent?.entries?.[0]?.id, olderEntry.id);
     assert.equal(delMemRes.structuredContent?.memoryStats?.total, 1);
 
-    // app_apply_persona_rules：原子追加去重 + 更新 lastDistilledAt 与 memoryStats
+    // app_apply_persona_rules：原子追加去重 + 更新 lastDistilledAt 与容量字段
     const personaBeforeApply = fs.readFileSync(personaFile, "utf8").replace(/\s+$/, "");
     const applyRes1 = await client.callTool({
       name: "app_apply_persona_rules",
@@ -1985,9 +2029,14 @@ test("4. 打包后 dist/server.cjs MCP stdio 握手、9 工具 <=64 字符、APP
     });
     assert.equal(Boolean(applyRes1.isError), false);
     assert.equal(applyRes1.structuredContent?.kind, "persona_rules_applied");
+    assert.equal(applyRes1.structuredContent?.ok, true);
+    assert.equal(applyRes1.structuredContent?.capReached, false);
     assert.equal(applyRes1.structuredContent?.addedCount, 2);
     assert.equal(applyRes1.structuredContent?.skippedCount, 1);
     assert.equal(applyRes1.structuredContent?.addedRules?.length, 2);
+    assert.equal(applyRes1.structuredContent?.distilledRuleCount, 2);
+    assert.equal(applyRes1.structuredContent?.maxDistilledRules, 12);
+    assert.equal(applyRes1.structuredContent?.remainingDistillSlots, 10);
     assert.equal(applyRes1.structuredContent?.memoryStats?.total, 1);
     assert.equal(applyRes1.structuredContent?.memoryStats?.newSinceDistill, 0);
 
@@ -2022,6 +2071,81 @@ test("4. 打包后 dist/server.cjs MCP stdio 握手、9 工具 <=64 字符、APP
     assert.equal(applyResEmpty.structuredContent?.addedCount, 0);
     assert.equal(applyResEmpty.structuredContent?.skippedCount, 0);
 
+    // v0.7.1 app_manage_persona_rules (list & delete) + 12 条硬上限 capReached 拦截
+    const listRulesRes = await client.callTool({
+      name: "app_manage_persona_rules",
+      arguments: { action: "list" },
+    });
+    assert.equal(Boolean(listRulesRes.isError), false);
+    assert.equal(listRulesRes.structuredContent?.kind, "persona_rules_list");
+    assert.equal(listRulesRes.structuredContent?.ok, true);
+    assert.equal(listRulesRes.structuredContent?.count, 2);
+    assert.equal(listRulesRes.structuredContent?.maxRules, 12);
+    assert.equal(listRulesRes.structuredContent?.remainingSlots, 10);
+    assert.equal(listRulesRes.structuredContent?.rules?.length, 2);
+    assert.ok(listRulesRes.structuredContent.rules[0].id.startsWith("pr_"));
+
+    const delRuleId = listRulesRes.structuredContent.rules[0].id;
+    const delRuleRes = await client.callTool({
+      name: "app_manage_persona_rules",
+      arguments: { action: "delete", id: delRuleId },
+    });
+    assert.equal(Boolean(delRuleRes.isError), false);
+    assert.equal(delRuleRes.structuredContent?.ok, true);
+    assert.equal(delRuleRes.structuredContent?.count, 1);
+    assert.equal(delRuleRes.structuredContent?.remainingSlots, 11);
+    assert.equal(delRuleRes.structuredContent?.rules?.length, 1);
+
+    // 填满到 12 条后再次追加 -> 必须返回 isError: false, ok: false, capReached: true 且不改动文件与 lastDistilledAt
+    const fillerRules = [
+      "数据库迁移脚本落盘前先给回滚预案和备份清单。",
+      "前端改版必须附带 380px 窄屏与暗浅双主题实拍截图。",
+      "排查代理超时先抓真实握手日志，禁止凭猜测改超时值。",
+      "视频口播脚本优先核对前 3 秒钩子和转场盲听衔接。",
+      "科研实验对比前先对齐统一随机种子与基线超参数。",
+      "新增 MCP 工具必须校验全名不超过 64 字符且隔离权限。",
+      "外部接口故障降级方案禁止静默吞错或写脏缓存。",
+      "文档首屏只讲真实场景痛点与实测指标，禁用空洞黑话。",
+      "批处理脚本输出优先采用结构化 JSON 方便后续复核。",
+      "重构老代码时严格分步提交，每步保持全量离线测试通过。",
+      "配置文件读写一律采用临时文件原子重命名防止写半截。",
+    ];
+    const fillRes = await client.callTool({
+      name: "app_apply_persona_rules",
+      arguments: { rules: fillerRules },
+    });
+    assert.equal(Boolean(fillRes.isError), false);
+    assert.equal(fillRes.structuredContent?.ok, true);
+    assert.equal(fillRes.structuredContent?.capReached, false);
+    assert.equal(fillRes.structuredContent?.addedCount, 11);
+    assert.equal(fillRes.structuredContent?.distilledRuleCount, 12);
+    assert.equal(fillRes.structuredContent?.remainingDistillSlots, 0);
+
+    const personaAtCap = fs.readFileSync(personaFile, "utf8");
+    const lastDistilledBeforeCap = (
+      await client.callTool({ name: "app_poll_state", arguments: {} })
+    ).structuredContent?.prefs?.lastDistilledAt;
+
+    const overCapRes = await client.callTool({
+      name: "app_apply_persona_rules",
+      arguments: {
+        rules: ["第 13 条全新规则：满额时必须被硬上限拦截且绝不自动淘汰旧条。"],
+      },
+    });
+    assert.equal(Boolean(overCapRes.isError), false, "满 12 条拦截应返回友好业务响应 isError=false");
+    assert.equal(overCapRes.structuredContent?.ok, false);
+    assert.equal(overCapRes.structuredContent?.capReached, true);
+    assert.equal(overCapRes.structuredContent?.addedCount, 0);
+    assert.equal(overCapRes.structuredContent?.distilledRuleCount, 12);
+    assert.equal(overCapRes.structuredContent?.maxDistilledRules, 12);
+    assert.equal(overCapRes.structuredContent?.remainingDistillSlots, 0);
+    assert.ok(overCapRes.structuredContent?.error.includes("12"));
+    assert.equal(
+      fs.readFileSync(personaFile, "utf8"),
+      personaAtCap,
+      "满 12 条被拦截时 persona_prompt.md 必须逐字节零改动"
+    );
+
     const pollRes = await client.callTool({ name: "app_poll_state", arguments: {} });
     assert.equal(pollRes.structuredContent?.dualTrack, false);
     assert.equal(pollRes.structuredContent?.prefs?.dualTrack, false);
@@ -2030,12 +2154,16 @@ test("4. 打包后 dist/server.cjs MCP stdio 握手、9 工具 <=64 字符、APP
     assert.equal(pollRes.structuredContent?.prefs?.quickPhrases?.[1]?.label, "跑全量");
     assert.equal(
       pollRes.structuredContent?.prefs?.lastDistilledAt,
-      prefsBeforeEmptyApply,
-      "空 rules 调用不得推进 lastDistilledAt"
+      lastDistilledBeforeCap,
+      "capReached=true 被拦截时不得推进 lastDistilledAt"
     );
+    assert.equal(pollRes.structuredContent?.distilledRuleCount, 12);
+    assert.equal(pollRes.structuredContent?.maxDistilledRules, 12);
+    assert.equal(pollRes.structuredContent?.remainingDistillSlots, 0);
     assert.equal(pollRes.structuredContent?.memoryStats?.total, 1);
     assert.equal(pollRes.structuredContent?.memoryStats?.pinnedCount, 1);
     assert.equal(pollRes.structuredContent?.memoryStats?.newSinceDistill, 0);
+    assert.ok(prefsBeforeEmptyApply, "前置 lastDistilledAt 应有效");
   } finally {
     await client.close();
     fs.rmSync(brainDir, { recursive: true, force: true });
@@ -2356,7 +2484,7 @@ test("4c. v0.7.0 transcript 执行信号/缓存读尾与 context-intel 闭环雷
     assert.equal(rErr.primaryFileLabel, "src/engine.mjs");
     assert.ok(rErr.primaryFileUri.startsWith("file://"));
 
-    // 优先级 2: edited without verify > pending steps > closing question
+    // 优先级 2: edited without verify > pending steps
     const rNoVerify = buildLocalOpenLoopRadar({
       executionSignals: sigGitStatus,
       aiClosingHook: "要不要直接发版？",
@@ -2364,19 +2492,17 @@ test("4c. v0.7.0 transcript 执行信号/缓存读尾与 context-intel 闭环雷
     });
     assert.equal(rNoVerify.severity, "warn");
     assert.equal(rNoVerify.badge, "未跑测");
-    assert.ok(rNoVerify.summary.includes("2 个文件"));
+    assert.ok(rNoVerify.summary.includes("2 个代码/配置文件"));
     assert.equal(rNoVerify.primaryFileLabel, "src/helper.mjs");
     assert.ok(rNoVerify.primaryFileUri.startsWith("file://"));
 
-    // P1-4：turnStatus === "running" 时编辑未跑测不得误报红色/黄色「未跑测」，应退回中性「已改动」
+    // v0.7.1：turnStatus === "running" 时编辑未跑测既不误报「未跑测」，也不再输出噪音「已改动」（直接 0px 隐身）
     const rRunningEdited = buildLocalOpenLoopRadar({
       executionSignals: sigGitStatus,
       aiClosingHook: "",
       turnStatus: "running",
     });
-    assert.equal(rRunningEdited.severity, "ok");
-    assert.equal(rRunningEdited.badge, "已改动");
-    assert.ok(rRunningEdited.summary.includes("2 个文件"));
+    assert.equal(rRunningEdited, null);
 
     // P1-3：编辑 7+ 个文件（editedFiles 仅保留前 6，_editedRawPathsForUiOnly 保留末 3）及同名不同目录文件不得错配 label 与 URI
     const sevenFiles = [];
@@ -2466,14 +2592,13 @@ test("4c. v0.7.0 transcript 执行信号/缓存读尾与 context-intel 闭环雷
     assert.equal(rPending.severity, "info");
     assert.equal(rPending.badge, "待闭环");
 
-    // 优先级 4: closing question（仅 ready 时触发）
+    // v0.7.1：常规问句不再触发高频噪音「待拍板」，返回 null（0px 隐身）
     const rDecision = buildLocalOpenLoopRadar({
       executionSignals: { editedFiles: [], hadToolError: false, hasPendingSteps: false },
       aiClosingHook: "方案 A 还是 B，你更倾向哪一个？",
       turnStatus: "ready",
     });
-    assert.equal(rDecision.severity, "info");
-    assert.equal(rDecision.badge, "待拍板");
+    assert.equal(rDecision, null, "v0.7.1 常规问句不再触发高频待拍板");
     assert.equal(
       buildLocalOpenLoopRadar({
         executionSignals: { editedFiles: [], hadToolError: false, hasPendingSteps: false },
@@ -2481,10 +2606,10 @@ test("4c. v0.7.0 transcript 执行信号/缓存读尾与 context-intel 闭环雷
         turnStatus: "running",
       }),
       null,
-      "running 态不应误报待拍板"
+      "running 态同样返回 null"
     );
 
-    // 优先级 5: edited + ranVerifyCommand -> ok 已验证
+    // 优先级 4: edited + ranVerifyCommand -> ok 已验证
     const rVerifiedDirty = buildLocalOpenLoopRadar({
       executionSignals: {
         editedFiles: ["src/engine.mjs"],
@@ -2502,7 +2627,7 @@ test("4c. v0.7.0 transcript 执行信号/缓存读尾与 context-intel 闭环雷
     assert.ok(rVerifiedDirty.summary.includes("3 处未提交"));
     assert.equal(rVerifiedDirty.primaryFileLabel, "src/engine.mjs");
 
-    // 优先级 6: git ahead > 0 && dirtyCount === 0 -> 待推送
+    // 优先级 5: git ahead > 0 && dirtyCount === 0 -> 待推送
     const rAhead = buildLocalOpenLoopRadar({
       executionSignals: { editedFiles: [], ranVerifyCommand: false },
       gitState: { branch: "main", dirtyCount: 0, ahead: 2, behind: 0 },
@@ -2522,11 +2647,11 @@ test("4c. v0.7.0 transcript 执行信号/缓存读尾与 context-intel 闭环雷
     assert.equal(mergedWarn.source, "hybrid");
     assert.equal(mergedWarn.primaryFileUri, rNoVerify.primaryFileUri);
 
-    const mergedInfo = mergeOpenLoopRadar(rDecision, "确认是否默认开启熔断冷却");
+    const mergedInfo = mergeOpenLoopRadar(rPending, "确认是否默认开启熔断冷却");
     assert.equal(mergedInfo.severity, "info");
-    assert.equal(mergedInfo.badge, "待拍板");
+    assert.equal(mergedInfo.badge, "待闭环");
     assert.equal(mergedInfo.summary, "确认是否默认开启熔断冷却");
-    assert.equal(mergedInfo.detail, rDecision.summary);
+    assert.equal(mergedInfo.detail, rPending.summary);
     assert.equal(mergedInfo.source, "hybrid");
 
     const mergedOk = mergeOpenLoopRadar(rVerifiedDirty, "改动已验证，可核对 diff 提交");
@@ -2887,7 +3012,11 @@ test("4e. v0.7.0 gemini.mjs 雷达合并与防路径泄露、熔断器跨轮绕�
     assert.equal(call1.circuitBypassed, false);
     assert.equal(call1.fallbackUsed, true);
     assert.equal(call1.model, "gemini-4-hydrogen");
-    assert.deepEqual(attemptedModelsPerCall[0], ["gemini-4-neon", "gemini-4-hydrogen"]);
+    assert.deepEqual(
+      attemptedModelsPerCall[0],
+      ["gemini-4-neon", "gemini-4-neon", "gemini-4-hydrogen"],
+      "v0.7.1: 4-neon 先试 interactions 再试 generateContent，均 503 后降级至 4-hydrogen"
+    );
     assert.ok(call1.radar, "predictNextSentences 应返回合并后的 radar");
     assert.equal(call1.radar.severity, "warn");
     assert.equal(call1.radar.badge, "未跑测");
@@ -3221,6 +3350,1159 @@ test("4e. v0.7.0 gemini.mjs 雷达合并与防路径泄露、熔断器跨轮绕�
     assert.deepEqual(distilledEmpty.rules, []);
   } finally {
     fs.rmSync(brainDir, { recursive: true, force: true });
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("4f. v0.7.1 transcript.mjs 尾端波次报错、纯文档与对话级 scratch 豁免、验证命令与 context-intel 高信噪比雷达", () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "npp-v071-sig-"));
+  try {
+    // 1) 多波次中间报错被后续成功波次恢复 -> hadToolError === false
+    const recoveredSteps = [
+      {
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        content: "<USER_REQUEST>\n查一下环境\n</USER_REQUEST>",
+      },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "波次 1 探测",
+        tool_calls: [{ name: "run_command", args: { CommandLine: "git status" } }],
+      },
+      {
+        step_index: 2,
+        source: "SYSTEM",
+        type: "GENERIC",
+        status: "ERROR",
+        content: "probe failed",
+      },
+      {
+        step_index: 3,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "波次 2 恢复",
+        tool_calls: [{ name: "read_file", args: { Path: path.join(workDir, "src", "ok.mjs") } }],
+      },
+      {
+        step_index: 4,
+        source: "SYSTEM",
+        type: "GENERIC",
+        status: "DONE",
+        content: "read ok",
+      },
+      {
+        step_index: 5,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "已查清楚。",
+      },
+    ];
+    assert.equal(
+      extractLatestTurnExecutionSignals(recoveredSteps).hadToolError,
+      false,
+      "中间非验证波次报错被后续成功波次恢复后 hadToolError 应为 false"
+    );
+
+    // 2) 尾端波次报错 -> hadToolError === true
+    const tailErrorSteps = [
+      recoveredSteps[0],
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "波次 1 成功",
+        tool_calls: [{ name: "read_file", args: { Path: path.join(workDir, "src", "ok.mjs") } }],
+      },
+      { step_index: 2, source: "SYSTEM", type: "GENERIC", status: "DONE", content: "ok" },
+      {
+        step_index: 3,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "波次 2 尾端失败",
+        tool_calls: [{ name: "run_command", args: { CommandLine: "git status" } }],
+      },
+      { step_index: 4, source: "SYSTEM", type: "GENERIC", status: "FAILED", content: "boom" },
+      {
+        step_index: 5,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "命令失败了。",
+      },
+    ];
+    assert.equal(
+      extractLatestTurnExecutionSignals(tailErrorSteps).hadToolError,
+      true,
+      "尾端波次报错 hadToolError 必须为 true"
+    );
+
+    // 3) 验证波次失败且后续仅做非验证操作（未重跑验证）-> hadToolError === true；后续重跑验证成功 -> false
+    const failedVerifyUnrecovered = [
+      recoveredSteps[0],
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "跑测试",
+        tool_calls: [{ name: "run_command", args: { CommandLine: "uv run pytest -q" } }],
+      },
+      { step_index: 2, source: "SYSTEM", type: "GENERIC", status: "ERROR", content: "1 failed" },
+      {
+        step_index: 3,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "只读查日志（未重跑测试）",
+        tool_calls: [{ name: "read_file", args: { Path: path.join(workDir, "src", "ok.mjs") } }],
+      },
+      { step_index: 4, source: "SYSTEM", type: "GENERIC", status: "DONE", content: "ok" },
+    ];
+    assert.equal(
+      extractLatestTurnExecutionSignals(failedVerifyUnrecovered).hadToolError,
+      true,
+      "验证波次失败后仅执行只读查询而未重跑验证时 hadToolError 应保持 true"
+    );
+
+    const failedVerifyRecovered = [
+      ...failedVerifyUnrecovered,
+      {
+        step_index: 5,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "重跑测试成功",
+        tool_calls: [{ name: "run_command", args: { CommandLine: "uv run pytest -q" } }],
+      },
+      { step_index: 6, source: "SYSTEM", type: "GENERIC", status: "DONE", content: "passed" },
+    ];
+    assert.equal(
+      extractLatestTurnExecutionSignals(failedVerifyRecovered).hadToolError,
+      false,
+      "验证波次失败后重新跑通验证 hadToolError 应恢复为 false"
+    );
+
+    // 4) isPureDocOrStaticAsset 白名单与代码/配置非豁免
+    for (const docPath of [
+      "README.md",
+      "docs/guide.mdx",
+      "notes.txt",
+      "screenshots/dark.png",
+      "assets/logo.svg",
+      "README",
+      "CHANGELOG",
+      "LICENSE",
+    ]) {
+      assert.equal(isPureDocOrStaticAsset(docPath), true, `应豁免纯文档/素材: ${docPath}`);
+    }
+    for (const codePath of [
+      "src/gemini.mjs",
+      "scripts/profile.py",
+      "package.json",
+      "Dockerfile",
+      "src/App.tsx",
+      "Makefile",
+    ]) {
+      assert.equal(isPureDocOrStaticAsset(codePath), false, `代码/配置不得被豁免: ${codePath}`);
+    }
+
+    // 5) isEphemeralScratchPath：豁免对话级 brain/<uuid>/scratch/，绝不误伤真实仓库 .../antigravity/scratch/<repo>/
+    const ephemeralPosix =
+      "/home/dev/.gemini/antigravity/brain/11111111-1111-4111-8111-111111111111/scratch/profile_real.py";
+    const ephemeralWin =
+      "D:\\dev\\.gemini\\antigravity\\brain\\11111111-1111-4111-8111-111111111111\\scratch\\profile_real.py";
+    const sysGenPath =
+      "/home/dev/.gemini/antigravity/brain/11111111-1111-4111-8111-111111111111/.system_generated/steps/a.json";
+    const realRepoPosix =
+      "/home/dev/.gemini/antigravity/scratch/demo-repo/src/gemini.mjs";
+    const realRepoWin =
+      "D:\\dev\\.gemini\\antigravity\\scratch\\demo-repo\\src\\gemini.mjs";
+
+    assert.equal(isEphemeralScratchPath(ephemeralPosix), true);
+    assert.equal(isEphemeralScratchPath(ephemeralWin), true);
+    assert.equal(isEphemeralScratchPath(sysGenPath), true);
+    assert.equal(
+      isEphemeralScratchPath(realRepoPosix),
+      false,
+      "真实仓库 .../antigravity/scratch/demo-repo/src/gemini.mjs 不得被误判为临时草稿"
+    );
+    assert.equal(
+      isEphemeralScratchPath(realRepoWin),
+      false,
+      "Windows 路径下的真实仓库不得被误判为临时草稿"
+    );
+
+    // 6) 混合改动（代码 + .md + 对话 scratch）仅把代码文件放入 verifiableEditedFiles，且雷达优先展示代码文件
+    const realCodeFile = path.join(workDir, "src", "core_fix.mjs");
+    const realDocFile = path.join(workDir, "docs", "README.md");
+    const fakeBrainScratchFile = path.join(
+      workDir,
+      ".gemini",
+      "antigravity",
+      "brain",
+      "22222222-2222-4222-8222-222222222222",
+      "scratch",
+      "profile_real.py"
+    );
+    for (const f of [realCodeFile, realDocFile, fakeBrainScratchFile]) {
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, "// test\n", "utf8");
+    }
+
+    const mixedSig = extractLatestTurnExecutionSignals([
+      recoveredSteps[0],
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "混合编辑",
+        tool_calls: [
+          { name: "edit_file", args: { Path: realCodeFile } },
+          { name: "write_file", args: { Path: fakeBrainScratchFile } },
+          { name: "edit_file", args: { Path: realDocFile } },
+        ],
+      },
+    ]);
+    assert.deepEqual(mixedSig.verifiableEditedFiles, ["src/core_fix.mjs"]);
+    assert.equal(mixedSig.editedFiles.length, 3);
+
+    const mixedRadar = buildLocalOpenLoopRadar({
+      executionSignals: mixedSig,
+      turnStatus: "ready",
+    });
+    assert.ok(mixedRadar);
+    assert.equal(mixedRadar.severity, "warn");
+    assert.equal(mixedRadar.badge, "未跑测");
+    assert.ok(
+      mixedRadar.summary.includes("1 个代码/配置文件"),
+      `混合改动应只统计代码/配置文件数量: ${mixedRadar.summary}`
+    );
+    assert.equal(
+      mixedRadar.primaryFileLabel,
+      "src/core_fix.mjs",
+      "混合改动中即使 .md 最后修改，雷达主文件也应优先指向可验证代码文件"
+    );
+
+    // 7) 纯文档改动与纯对话级 scratch 改动 -> buildLocalOpenLoopRadar 返回 null（绝不误报未跑测）
+    const docOnlySig = extractLatestTurnExecutionSignals([
+      recoveredSteps[0],
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "只改文档",
+        tool_calls: [{ name: "edit_file", args: { Path: realDocFile } }],
+      },
+    ]);
+    assert.deepEqual(docOnlySig.verifiableEditedFiles, []);
+    assert.equal(
+      buildLocalOpenLoopRadar({ executionSignals: docOnlySig, turnStatus: "ready" }),
+      null,
+      "纯文档编辑不得触发未跑测告警"
+    );
+
+    const scratchOnlySig = extractLatestTurnExecutionSignals([
+      recoveredSteps[0],
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "只写对话临时脚本",
+        tool_calls: [{ name: "write_file", args: { Path: fakeBrainScratchFile } }],
+      },
+    ]);
+    assert.deepEqual(scratchOnlySig.verifiableEditedFiles, []);
+    assert.equal(
+      buildLocalOpenLoopRadar({ executionSignals: scratchOnlySig, turnStatus: "ready" }),
+      null,
+      "对话级 brain/<uuid>/scratch 临时脚本不得触发未跑测告警"
+    );
+
+    // 8) VERIFY_COMMAND_RE 新增匹配 uv run pytest / ruff check / vulture 且拒绝 git commit -m "fix pytest"
+    const runStepsForCmd = (cmd) => [
+      recoveredSteps[0],
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "run",
+        tool_calls: [{ name: "run_command", args: { CommandLine: cmd } }],
+      },
+    ];
+    for (const okCmd of [
+      "uv run pytest tests/",
+      "uv run ruff check src",
+      "ruff check src/app.py",
+      "vulture src/",
+      "uv run python -m unittest",
+    ]) {
+      assert.equal(
+        extractLatestTurnExecutionSignals(runStepsForCmd(okCmd)).ranVerifyCommand,
+        true,
+        `应识别新增验证命令: ${okCmd}`
+      );
+    }
+    assert.equal(
+      extractLatestTurnExecutionSignals(
+        runStepsForCmd('git commit -m "fix pytest"')
+      ).ranVerifyCommand,
+      false,
+      'git commit -m "fix pytest" 绝不得误判为验证命令'
+    );
+
+    // 9) 已验证代码改动 -> ok 已验证
+    const verifiedRadar = buildLocalOpenLoopRadar({
+      executionSignals: {
+        ...mixedSig,
+        ranVerifyCommand: true,
+      },
+      turnStatus: "ready",
+    });
+    assert.equal(verifiedRadar?.severity, "ok");
+    assert.equal(verifiedRadar?.badge, "已验证");
+
+    // 10) P1-2：先跑测后改代码 -> 重置 ranVerifyCommand=false（报未跑测）；先跑测后仅改纯文档/临时 scratch -> 保持 ranVerifyCommand=true（报已验证）
+    const editAfterVerifySig = extractLatestTurnExecutionSignals([
+      recoveredSteps[0],
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "先跑测试",
+        tool_calls: [{ name: "run_command", args: { CommandLine: "npm test" } }],
+      },
+      { step_index: 2, source: "SYSTEM", type: "GENERIC", status: "DONE", content: "pass" },
+      {
+        step_index: 3,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "跑测后又改了代码文件",
+        tool_calls: [{ name: "edit_file", args: { Path: realCodeFile } }],
+      },
+    ]);
+    assert.equal(
+      editAfterVerifySig.ranVerifyCommand,
+      false,
+      "P1-2: 验证命令之后又修改代码文件必须重置 ranVerifyCommand=false"
+    );
+    const editAfterVerifyRadar = buildLocalOpenLoopRadar({
+      executionSignals: editAfterVerifySig,
+      turnStatus: "ready",
+    });
+    assert.equal(editAfterVerifyRadar?.severity, "warn");
+    assert.equal(editAfterVerifyRadar?.badge, "未跑测");
+
+    const docAfterVerifySig = extractLatestTurnExecutionSignals([
+      recoveredSteps[0],
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "改代码并跑测",
+        tool_calls: [
+          { name: "edit_file", args: { Path: realCodeFile } },
+          { name: "run_command", args: { CommandLine: "npm test" } },
+        ],
+      },
+      { step_index: 2, source: "SYSTEM", type: "GENERIC", status: "DONE", content: "pass" },
+      {
+        step_index: 3,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "跑测后仅补充文档和对话临时脚本",
+        tool_calls: [
+          { name: "edit_file", args: { Path: realDocFile } },
+          { name: "write_file", args: { Path: fakeBrainScratchFile } },
+        ],
+      },
+    ]);
+    assert.equal(
+      docAfterVerifySig.ranVerifyCommand,
+      true,
+      "P1-2: 验证后仅改纯文档或对话临时 scratch 应保留 ranVerifyCommand=true"
+    );
+    const docAfterVerifyRadar = buildLocalOpenLoopRadar({
+      executionSignals: docAfterVerifySig,
+      turnStatus: "ready",
+    });
+    assert.equal(docAfterVerifyRadar?.severity, "ok");
+    assert.equal(docAfterVerifyRadar?.badge, "已验证");
+
+    // 11) P2-1：改完 app.mjs 后再连改 3+ 个 .md 文档 -> app.mjs 必须保留在 _editedRawPathsForUiOnly 且成为雷达主文件
+    const appFile = path.join(workDir, "src", "app.mjs");
+    const docA = path.join(workDir, "docs", "a.md");
+    const docB = path.join(workDir, "docs", "b.md");
+    const docC = path.join(workDir, "docs", "c.md");
+    for (const f of [appFile, docA, docB, docC]) {
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, "// fixture\n", "utf8");
+    }
+    const manyDocsAfterCodeSig = extractLatestTurnExecutionSignals([
+      recoveredSteps[0],
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "先改代码再连改 3 篇文档",
+        tool_calls: [
+          { name: "edit_file", args: { Path: appFile } },
+          { name: "edit_file", args: { Path: docA } },
+          { name: "edit_file", args: { Path: docB } },
+          { name: "edit_file", args: { Path: docC } },
+        ],
+      },
+    ]);
+    assert.ok(
+      manyDocsAfterCodeSig._editedRawPathsForUiOnly.includes(appFile),
+      "P2-1: 3+ 篇文档不得把可验证代码文件挤出 _editedRawPathsForUiOnly"
+    );
+    const manyDocsRadar = buildLocalOpenLoopRadar({
+      executionSignals: manyDocsAfterCodeSig,
+      turnStatus: "ready",
+    });
+    assert.equal(manyDocsRadar?.badge, "未跑测");
+    assert.equal(manyDocsRadar?.primaryFileLabel, "src/app.mjs");
+
+    // 12) v0.7.1 真实 transcript.jsonl 二次 JSON 编码 args 解包 + 扩展 VERIFY_COMMAND_RE 回归
+    const jsonEncodedPySig = extractLatestTurnExecutionSignals([
+      recoveredSteps[0],
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "修改代码并执行多行 PowerShell uv 验证",
+        tool_calls: [
+          {
+            name: "edit_file",
+            args: {
+              Path: JSON.stringify("C:\\demo\\src\\v3_writer.py"),
+            },
+          },
+          {
+            name: "run_command",
+            args: {
+              CommandLine: JSON.stringify(
+                "Push-Location 'C:\\demo';\nuv run --locked --extra all pytest --cov=demo -q;"
+              ),
+            },
+          },
+        ],
+      },
+      { step_index: 2, source: "SYSTEM", type: "GENERIC", status: "DONE", content: "passed" },
+    ]);
+    assert.equal(
+      jsonEncodedPySig.ranVerifyCommand,
+      true,
+      "二次 JSON 编码的多行 PowerShell uv run --locked --extra all pytest 必须识别为已验证"
+    );
+    assert.ok(
+      jsonEncodedPySig.verifiableEditedFiles.includes("src/v3_writer.py"),
+      "二次 JSON 编码 Windows Path 解包后应提取 src/v3_writer.py"
+    );
+    assert.equal(
+      jsonEncodedPySig._editedRawPathsForUiOnly[0],
+      "C:\\demo\\src\\v3_writer.py",
+      "解包后的原始 Windows 绝对路径不得残留双反斜杠或外层引号"
+    );
+    const jsonEncodedPyRadar = buildLocalOpenLoopRadar({
+      executionSignals: jsonEncodedPySig,
+      turnStatus: "ready",
+    });
+    assert.equal(jsonEncodedPyRadar?.severity, "ok");
+    assert.equal(jsonEncodedPyRadar?.badge, "已验证");
+
+    // 多行前端命令 + 各类带中间参数/子脚本/引号路径的真实命令（双 JSON 编码）
+    for (const encodedCmd of [
+      "Push-Location 'C:\\demo\\frontend';\nnpx tsc --noEmit;\nnpm run test:coverage;",
+      "Push-Location 'C:\\demo';\nuv run --locked --extra all ruff check .",
+      "Push-Location 'C:\\demo';\nuv run --locked --extra all mypy robocollect scripts examples",
+      "Push-Location 'C:\\demo';\nuv run --locked --extra all vulture robocollect scripts --min-confidence 80",
+      "Push-Location 'C:\\demo';\nuv run --locked python scripts/check_clean_room.py",
+      "Push-Location 'C:\\demo';\nuv run --locked --extra all robocollect verify-chaos --json",
+      "npm run check:dead",
+      "npm run build:ui",
+      "& 'C:\\demo\\.venv\\Scripts\\python.exe' -m pytest -q",
+      "& 'C:\\demo\\.venv\\Scripts\\pytest.exe' -q",
+    ]) {
+      assert.equal(
+        extractLatestTurnExecutionSignals(
+          runStepsForCmd(JSON.stringify(encodedCmd))
+        ).ranVerifyCommand,
+        true,
+        `二次 JSON 编码验证命令应命中: ${encodedCmd}`
+      );
+    }
+
+    // update_steps 的 steps 为 JSON 字符串数组时必须正确解包并跟踪 pending/done 状态
+    const jsonEncodedStepsPendingSig = extractLatestTurnExecutionSignals([
+      recoveredSteps[0],
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "更新步骤",
+        tool_calls: [
+          {
+            name: "update_steps",
+            args: {
+              steps: JSON.stringify([{ status: "in_progress", title: "Run tests" }]),
+            },
+          },
+        ],
+      },
+    ]);
+    assert.equal(
+      jsonEncodedStepsPendingSig.hasPendingSteps,
+      true,
+      "JSON 字符串编码的 update_steps.steps 包含 in_progress 时 hasPendingSteps 必须为 true"
+    );
+
+    const jsonEncodedStepsDoneSig = extractLatestTurnExecutionSignals([
+      recoveredSteps[0],
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "步骤开始",
+        tool_calls: [
+          {
+            name: "update_steps",
+            args: {
+              steps: JSON.stringify([{ status: "in_progress", title: "Run tests" }]),
+            },
+          },
+        ],
+      },
+      {
+        step_index: 2,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "步骤完成",
+        tool_calls: [
+          {
+            name: "update_steps",
+            args: {
+              steps: JSON.stringify([{ status: "done", title: "Run tests" }]),
+            },
+          },
+        ],
+      },
+    ]);
+    assert.equal(
+      jsonEncodedStepsDoneSig.hasPendingSteps,
+      false,
+      "后续 update_steps 全部 done 后 hasPendingSteps 应回落为 false"
+    );
+
+    // 13) 内部 .system_generated/ 与对话 scratch/ 文件绝不泄漏到雷达右侧文件预览按钮（含防御性直传兜底）
+    const sysGenPlanFile = path.join(workDir, ".system_generated", "swarm", "plan.json");
+    fs.mkdirSync(path.dirname(sysGenPlanFile), { recursive: true });
+    fs.writeFileSync(sysGenPlanFile, '{"tasks":[]}\n', "utf8");
+    const sysGenPendingSig = extractLatestTurnExecutionSignals([
+      recoveredSteps[0],
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "写入内部计划并更新步骤",
+        tool_calls: [
+          { name: "write_file", args: { Path: sysGenPlanFile } },
+          { name: "write_file", args: { Path: fakeBrainScratchFile } },
+          {
+            name: "update_steps",
+            args: {
+              steps: JSON.stringify([{ status: "in_progress", title: "Track swarm" }]),
+            },
+          },
+        ],
+      },
+    ]);
+    assert.deepEqual(
+      sysGenPendingSig._editedRawPathsForUiOnly,
+      [],
+      ".system_generated/ 与对话 scratch/ 文件绝不得进入 _editedRawPathsForUiOnly"
+    );
+    const sysGenPendingRadar = buildLocalOpenLoopRadar({
+      executionSignals: sysGenPendingSig,
+      turnStatus: "ready",
+    });
+    assert.equal(sysGenPendingRadar?.badge, "待闭环");
+    assert.equal(sysGenPendingRadar?.primaryFileLabel, "");
+    assert.equal(sysGenPendingRadar?.primaryFileUri, "");
+
+    const defenseInDepthRadar = buildLocalOpenLoopRadar({
+      executionSignals: {
+        editedFiles: ["swarm/plan.json"],
+        verifiableEditedFiles: [],
+        hasPendingSteps: true,
+        ranVerifyCommand: false,
+        hadToolError: false,
+        _editedRawPathsForUiOnly: [sysGenPlanFile, fakeBrainScratchFile],
+      },
+      turnStatus: "ready",
+    });
+    assert.equal(defenseInDepthRadar?.badge, "待闭环");
+    assert.equal(defenseInDepthRadar?.primaryFileLabel, "");
+    assert.equal(defenseInDepthRadar?.primaryFileUri, "");
+
+    // 负向回归（普通字符串与二次 JSON 编码均须返回 false）+ 防 ReDoS 线性时间检查
+    for (const badCmd of [
+      'git commit -m "fix uv run pytest"',
+      'echo "npm run test:coverage"',
+      'echo "npm test"',
+      'git commit -m "fix (pytest bug)"',
+      `uv run ${"--extra ".repeat(60)}echo nope`,
+    ]) {
+      const t0 = performance.now();
+      assert.equal(
+        extractLatestTurnExecutionSignals(runStepsForCmd(badCmd)).ranVerifyCommand,
+        false,
+        `非验证命令不得误判: ${badCmd.slice(0, 60)}`
+      );
+      assert.equal(
+        extractLatestTurnExecutionSignals(
+          runStepsForCmd(JSON.stringify(badCmd))
+        ).ranVerifyCommand,
+        false,
+        `二次 JSON 编码非验证命令不得误判: ${badCmd.slice(0, 60)}`
+      );
+      assert.ok(
+        performance.now() - t0 < 100,
+        `VERIFY_COMMAND_RE 不得发生回溯抖动: ${badCmd.slice(0, 60)}`
+      );
+    }
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("4g. v0.7.1 gemini.mjs 分模型超时与级联、蒸馏防截断+overlapHint、被动反馈跳常用语/斜杠 与 memory.mjs 清洗/短确认句", async () => {
+  const brainDir = createFixtureBrainDir();
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "npp-v071-gem-"));
+  const templatePath = path.join(PROJECT_ROOT, "config", "persona_prompt.md");
+
+  try {
+    // 1) resolveAttemptTimeoutMs 分模型超时预算
+    assert.equal(resolveAttemptTimeoutMs("gemini-4-neon", "medium", true), 22_000);
+    assert.equal(resolveAttemptTimeoutMs("gemini-4-neon", "medium", false), 28_000);
+    assert.equal(resolveAttemptTimeoutMs("gemini-4-carbon", "medium", true), 22_000);
+    assert.equal(resolveAttemptTimeoutMs("gemini-4-carbon", "low", true), 15_000);
+    assert.equal(resolveAttemptTimeoutMs("gemini-4-hydrogen", "medium", true), 15_000);
+    assert.equal(resolveAttemptTimeoutMs("gemini-3.8-flash", "medium", true), 15_000);
+
+    // 2) buildAttemptCascade("gemini-4-neon") 包含同模型 generateContent 备选
+    const neonCascade = buildAttemptCascade("gemini-4-neon");
+    assert.equal(neonCascade[0].model, "gemini-4-neon");
+    assert.equal(neonCascade[0].api, "interactions");
+    assert.equal(neonCascade[1].model, "gemini-4-neon");
+    assert.equal(neonCascade[1].api, "generateContent");
+    assert.equal(neonCascade[2].model, "gemini-4-hydrogen");
+
+    // 3) memory.mjs normalizeMemoryReplyText / isGoodMemoryReply / classifyOutcomeAgainstCandidates
+    assert.equal(normalizeMemoryReplyText("@[Quote] 先贴单测日志"), "先贴单测日志");
+    assert.equal(normalizeMemoryReplyText("@[Quote] @[Quote] 改完跑回归"), "改完跑回归");
+    assert.equal(normalizeMemoryReplyText("@[Quote]"), "");
+    assert.equal(normalizeMemoryReplyText("@[Quote]   "), "");
+
+    assert.equal(isGoodMemoryReply("@[Quote]"), false);
+    assert.equal(isGoodMemoryReply("/plan"), false);
+    assert.equal(isGoodMemoryReply("/grill-me\n/swarm"), false);
+    assert.equal(
+      isGoodMemoryReply("Add a Streamable HTTP MCP server to your config file"),
+      false
+    );
+    assert.equal(
+      isGoodMemoryReply(
+        "Fix only the timeout listener in src/gemini.mjs and run npm test."
+      ),
+      true,
+      "正常英文工程指令不得被误杀"
+    );
+    assert.equal(isGoodMemoryReply("@[Quote] 补一条超时边界测试"), true);
+
+    const shortConfirmRes = classifyOutcomeAgainstCandidates("拖进去了", [
+      { text: "拖进去了，抖音弄完直接切B站。" },
+      { text: "先别急，把封面再核对一遍。" },
+    ]);
+    assert.deepEqual(shortConfirmRes, { outcome: "edited_hit", matchedIndex: 0 });
+    assert.deepEqual(
+      classifyOutcomeAgainstCandidates("@[Quote] 拖进去了", [
+        { text: "拖进去了，抖音弄完直接切B站。" },
+      ]),
+      { outcome: "edited_hit", matchedIndex: 0 }
+    );
+    assert.deepEqual(
+      classifyOutcomeAgainstCandidates("@[Quote] 按最小方案改完跑单测。", [
+        { text: "按最小方案改完跑单测。" },
+      ]),
+      { outcome: "exact_hit", matchedIndex: 0 }
+    );
+    // P1-1 回归：带末尾标点前缀确认句与合理短句仍命中 edited_hit，而反向/无关短回复绝不误判 edited_hit
+    assert.deepEqual(
+      classifyOutcomeAgainstCandidates("拖进去了。", [
+        { text: "拖进去了，抖音弄完直接切B站。" },
+      ]),
+      { outcome: "edited_hit", matchedIndex: 0 }
+    );
+    assert.deepEqual(
+      classifyOutcomeAgainstCandidates("按方案 B 落地", [
+        { text: "按方案 B 直接落地并补齐离线单测。" },
+      ]),
+      { outcome: "edited_hit", matchedIndex: 0 }
+    );
+    for (const [reply, cand] of [
+      ["不行！", "直接按这个方案改，如果不行再回退。"],
+      ["好的。", "这段效果不好的话直接重写。"],
+      ["不要改", "要不要改一下这个默认配置？"],
+      ["no.", "Yes, proceed now with the migration."],
+      ["stop", "Do not stop here, keep going."],
+    ]) {
+      assert.equal(
+        classifyOutcomeAgainstCandidates(reply, [{ text: cand }]).outcome,
+        "self_written",
+        `P1-1: 反向/无关短句 "${reply}" 对照 "${cand}" 必须判为 self_written`
+      );
+    }
+
+    // 4) distillPersonaSuggestions：>5000 字手写画像仍完整保留末尾蒸馏规则 + 透传可选 overlapHint
+    const bigPersonaPath = path.join(workDir, "big_persona.md");
+    const tailSentinelRule = "TAIL_RULE_SENTINEL_071：所有发布前必须校验 SHA-256 与离线测试全绿。";
+    fs.writeFileSync(
+      bigPersonaPath,
+      [
+        "# 超长私有沟通画像",
+        "",
+        "背景与手写偏好正文：".repeat(320),
+        "",
+        DISTILL_SECTION_HEADER,
+        "",
+        `- ${tailSentinelRule}`,
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+    const bigMemPath = path.join(workDir, "distill_mem.jsonl");
+    for (let i = 1; i <= 6; i++) {
+      recordStyleMemory(bigMemPath, {
+        conversationId: FIXTURE_IDS.mainReady,
+        stepIndex: i,
+        outcome: "self_written",
+        aiHook: `阶段 ${i} 已完成`,
+        userReply: `真实样本 #${i}：先贴改动影响面与终端输出再拍板。`,
+      });
+    }
+
+    let capturedDistillPrompt = "";
+    const distillRes = await distillPersonaSuggestions({
+      personaPath: bigPersonaPath,
+      defaultPersonaPath: templatePath,
+      memoryPath: bigMemPath,
+      model: GEMINI_MODEL,
+      customTransport: async (_ep, body) => {
+        capturedDistillPrompt = body?.input || "";
+        return {
+          statusCode: 200,
+          body: JSON.stringify({
+            steps: [
+              {
+                type: "model_output",
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      rules: [
+                        {
+                          title: "改前先列清单",
+                          rule: "涉及跨模块改动前先列影响文件清单，确认范围再动手。",
+                          evidence: "多次亲写要求先列改动范围",
+                          overlapHint: "与既有发布核对习惯相邻，建议保持独立聚焦改动前边界",
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            ],
+          }),
+        };
+      },
+    });
+    assert.ok(
+      capturedDistillPrompt.includes(tailSentinelRule),
+      "超长手写画像（>5000字）送蒸馏时必须 100% 保留末尾蒸馏小节规则"
+    );
+    assert.equal(distillRes.rules.length, 1);
+    assert.equal(
+      distillRes.rules[0].overlapHint,
+      "与既有发布核对习惯相邻，建议保持独立聚焦改动前边界"
+    );
+
+    // 5) detectPassiveUserTurnFeedback：跳过已配置 quickPhrases 与纯斜杠命令，不记录 self_written 扣分
+    const skipConvId = "99999999-9999-4999-8999-999999999999";
+    const skipConvPath = getTranscriptPath(skipConvId, brainDir);
+    fs.mkdirSync(path.dirname(skipConvPath), { recursive: true });
+    const skipMemPath = path.join(workDir, "skip_passive_mem.jsonl");
+    const quickTransport = async () => ({
+      statusCode: 200,
+      body: JSON.stringify({
+        steps: [
+          {
+            type: "model_output",
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  scene: "answer_choice",
+                  candidates: [
+                    { tag: "选A", text: "按方案 A 推进并补充测试。" },
+                    { tag: "追问", text: "方案 A 和 B 的维护成本差多少？" },
+                    { tag: "控范围", text: "只动核心路由文件。" },
+                  ],
+                }),
+              },
+            ],
+          },
+        ],
+      }),
+    });
+
+    const lines = [
+      JSON.stringify({
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        content: "<USER_REQUEST>\n评估一下两个方案\n</USER_REQUEST>",
+      }),
+      JSON.stringify({
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "已给出推荐方案，是否开工？",
+      }),
+    ];
+    fs.writeFileSync(skipConvPath, lines.join("\n"), "utf8");
+
+    // 轮次 1 预测建立 prevPred
+    await predictNextSentences({
+      conversationId: skipConvId,
+      brainDir,
+      personaPath: bigPersonaPath,
+      defaultPersonaPath: templatePath,
+      memoryPath: skipMemPath,
+      model: GEMINI_MODEL,
+      quickPhrases: DEFAULT_QUICK_PHRASES,
+      customTransport: quickTransport,
+    });
+
+    // 用户发出已配置常用语（DEFAULT_QUICK_PHRASES[0].text）-> 不得记为 self_written miss
+    lines.push(
+      JSON.stringify({
+        step_index: 2,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        content: `<USER_REQUEST>\n${DEFAULT_QUICK_PHRASES[0].text}\n</USER_REQUEST>`,
+      }),
+      JSON.stringify({
+        step_index: 3,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "已开工并完成第一步。",
+      })
+    );
+    fs.writeFileSync(skipConvPath, lines.join("\n"), "utf8");
+    await predictNextSentences({
+      conversationId: skipConvId,
+      brainDir,
+      personaPath: bigPersonaPath,
+      defaultPersonaPath: templatePath,
+      memoryPath: skipMemPath,
+      model: GEMINI_MODEL,
+      quickPhrases: DEFAULT_QUICK_PHRASES,
+      customTransport: quickTransport,
+    });
+    assert.equal(
+      loadStyleMemory(skipMemPath).length,
+      0,
+      "发送已配置常用语绝不得被被动反馈记为 self_written miss"
+    );
+
+    // 用户发出纯斜杠命令 `/plan` -> 同样跳过不扣分
+    lines.push(
+      JSON.stringify({
+        step_index: 4,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        content: "<USER_REQUEST>\n/grill-me\n/swarm\n</USER_REQUEST>",
+      }),
+      JSON.stringify({
+        step_index: 5,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "已进入方案访谈。",
+      })
+    );
+    fs.writeFileSync(skipConvPath, lines.join("\n"), "utf8");
+    await predictNextSentences({
+      conversationId: skipConvId,
+      brainDir,
+      personaPath: bigPersonaPath,
+      defaultPersonaPath: templatePath,
+      memoryPath: skipMemPath,
+      model: GEMINI_MODEL,
+      quickPhrases: DEFAULT_QUICK_PHRASES,
+      customTransport: quickTransport,
+    });
+    assert.equal(
+      loadStyleMemory(skipMemPath).length,
+      0,
+      "纯斜杠命令绝不得被被动反馈记入 style_memory"
+    );
+  } finally {
+    fs.rmSync(brainDir, { recursive: true, force: true });
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("4h. v0.7.1 persona.mjs 12 条硬上限、防截断蒸馏上下文、仅限专属小节单条删除与 CRLF 逐字节无损", () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "npp-v071-persona-"));
+  const templatePath = path.join(PROJECT_ROOT, "config", "persona_prompt.md");
+
+  try {
+    assert.equal(MAX_DISTILLED_PERSONA_RULES, 12);
+
+    // 1) buildPersonaContextForDistill：>5000 字手写画像完整保留整个末尾蒸馏小节
+    const longManual = [
+      "# 手写私有画像头部",
+      "A".repeat(5200),
+      "手写正文尾部保留句。",
+      "",
+      DISTILL_SECTION_HEADER,
+      "",
+      "- 蒸馏规则一：先复现再修代码。",
+      "- 蒸馏规则二：发版前核对全量测试。",
+    ].join("\n");
+    const distillCtx = buildPersonaContextForDistill(longManual, 4200);
+    assert.ok(distillCtx.length <= 4250);
+    assert.ok(distillCtx.includes(DISTILL_SECTION_HEADER));
+    assert.ok(distillCtx.includes("- 蒸馏规则一：先复现再修代码。"));
+    assert.ok(distillCtx.includes("- 蒸馏规则二：发版前核对全量测试。"));
+
+    // 2) CRLF 手写画像 + appendPersonaRules 12 条硬上限（含 11+2 越界原子拒绝）+ list/delete 隔离保护
+    const crlfPersonaPath = path.join(workDir, "crlf_persona.md");
+    const manualCrlfOriginal = [
+      "# 我的私有画像（CRLF）",
+      "",
+      "手写核心原则，一字不可变动：",
+      "- 手写规则 A：永远先给结论再展开。",
+      "- 手写规则 B：禁用空洞黑话。",
+      "",
+    ].join("\r\n");
+    fs.writeFileSync(crlfPersonaPath, manualCrlfOriginal, "utf8");
+
+    const uniqueRules = [
+      "规则01：修改底层模块前先列全量调用方影响面。",
+      "规则02：跑通离线单测并贴出真实通过数量再收尾。",
+      "规则03：前端样式改动必须实拍 380px 窄屏深浅双主题。",
+      "规则04：接口超时与熔断降级绝不写入脏缓存。",
+      "规则05：排查代理连接先分阶段区分握手与上游超时。",
+      "规则06：写文件持久化统一采用临时文件原子重命名。",
+      "规则07：视频审片优先核对前 3 秒钩子与口播盲听衔接。",
+      "规则08：开源首屏文档只写真实场景与实测基准数据。",
+      "规则09：科研基线对比先固定数据集切分与随机种子。",
+      "规则10：数据库结构变更前先准备可执行的回滚脚本。",
+      "规则11：任何公开仓库提交前必须执行净室隐私扫描。",
+      "规则12：遇到需求边界模糊先访谈拍板再写第一行代码。",
+    ];
+
+    // 先追加 11 条
+    const res11 = appendPersonaRules(
+      crlfPersonaPath,
+      uniqueRules.slice(0, 11),
+      templatePath
+    );
+    assert.equal(res11.ok, true);
+    assert.equal(res11.capReached, false);
+    assert.equal(res11.addedCount, 11);
+    assert.equal(res11.existingCount, 11);
+    assert.equal(res11.remainingSlots, 1);
+
+    // 11 条时尝试再追加 2 条新规则 -> 11+2 > 12 硬拦截、零部分写入、文件逐字节无损
+    const beforeOverflowBytes = fs.readFileSync(crlfPersonaPath);
+    const overflowRes = appendPersonaRules(
+      crlfPersonaPath,
+      [
+        uniqueRules[11],
+        "规则13：超额新规则必须整批拦截。",
+      ],
+      templatePath
+    );
+    assert.equal(overflowRes.ok, false);
+    assert.equal(overflowRes.capReached, true);
+    assert.equal(overflowRes.addedCount, 0);
+    assert.equal(overflowRes.existingCount, 11);
+    assert.equal(overflowRes.remainingSlots, 1);
+    assert.deepEqual(
+      fs.readFileSync(crlfPersonaPath),
+      beforeOverflowBytes,
+      "existingCount + new > 12 被拦截时文件必须逐字节未改动"
+    );
+
+    // 追加第 12 条 -> 成功满额
+    const res12 = appendPersonaRules(crlfPersonaPath, [uniqueRules[11]], templatePath);
+    assert.equal(res12.ok, true);
+    assert.equal(res12.existingCount, 12);
+    assert.equal(res12.remainingSlots, 0);
+
+    // existingCount >= 12 时继续追加 -> 硬拦截、零自动淘汰
+    const atCapBytes = fs.readFileSync(crlfPersonaPath);
+    const capBlockedRes = appendPersonaRules(
+      crlfPersonaPath,
+      ["规则14：满 12 条后再追加必须被拦截且绝不淘汰规则01。"],
+      templatePath
+    );
+    assert.equal(capBlockedRes.ok, false);
+    assert.equal(capBlockedRes.capReached, true);
+    assert.equal(capBlockedRes.addedCount, 0);
+    assert.deepEqual(fs.readFileSync(crlfPersonaPath), atCapBytes);
+
+    // listDistilledPersonaRules 只返回专属小节内 12 条，绝不包含手写规则 A / B
+    const listed = listDistilledPersonaRules(crlfPersonaPath, templatePath);
+    assert.equal(listed.count, 12);
+    assert.equal(listed.maxRules, 12);
+    assert.equal(listed.remainingSlots, 0);
+    assert.ok(!listed.rules.some((r) => r.text.includes("手写规则 A")));
+
+    // 传入不存在 ID 拒绝删除
+    assert.equal(
+      deleteDistilledPersonaRule(crlfPersonaPath, "pr_nonexist", templatePath).ok,
+      false
+    );
+
+    // 预热 ensurePersonaFile 缓存，验证 deleteDistilledPersonaRule 立即失效缓存
+    ensurePersonaFile(crlfPersonaPath, templatePath);
+    const resolvedCrlf = path.resolve(crlfPersonaPath);
+    let readCount = 0;
+    const origReadFileSync = fs.readFileSync;
+    fs.readFileSync = function spyPersonaRead(p, ...rest) {
+      if (typeof p === "string" && path.resolve(p) === resolvedCrlf) {
+        readCount += 1;
+      }
+      return origReadFileSync.call(this, p, ...rest);
+    };
+    try {
+      const del1 = deleteDistilledPersonaRule(
+        crlfPersonaPath,
+        listed.rules[0].id,
+        templatePath
+      );
+      assert.equal(del1.ok, true);
+      assert.equal(del1.count, 11);
+      assert.equal(del1.remainingSlots, 1);
+
+      const readsAfterDelete = readCount;
+      ensurePersonaFile(crlfPersonaPath, templatePath);
+      assert.equal(
+        readCount,
+        readsAfterDelete + 1,
+        "deleteDistilledPersonaRule 必须失效 personaCheckedCache 使后续 ensurePersonaFile 重读"
+      );
+    } finally {
+      fs.readFileSync = origReadFileSync;
+    }
+
+    // 逐条删除剩余 11 条 -> 删除最后一条时顺带清除空 DISTILL_SECTION_HEADER，逐字节还原原始 CRLF 手写正文！
+    let remaining = listDistilledPersonaRules(crlfPersonaPath, templatePath).rules;
+    while (remaining.length > 0) {
+      const d = deleteDistilledPersonaRule(
+        crlfPersonaPath,
+        remaining[0].id,
+        templatePath
+      );
+      assert.equal(d.ok, true);
+      remaining = d.rules;
+    }
+    const restoredContent = fs.readFileSync(crlfPersonaPath, "utf8");
+    assert.equal(
+      restoredContent,
+      manualCrlfOriginal,
+      "删空最后一条蒸馏规则后应清除空小节标题，并逐字节无损保留原始手写正文与 CRLF 换行符"
+    );
+    assert.ok(!restoredContent.includes(DISTILL_SECTION_HEADER));
+
+    // P2-4：混合换行文件（LF 手写头部 + CRLF 蒸馏小节 + LF 手写尾部）删除蒸馏规则时不得把外部 LF 改成 CRLF
+    const mixedEolPath = path.join(workDir, "mixed_eol_persona.md");
+    const manualHeadLf = "# 手写头部（纯 LF）\n\n- 手写规则一：永远先查根因。\n\n";
+    const manualTailLf = "## 后续手写补充（纯 LF）\n\n- 尾部手写规则保持 LF。\n";
+    const mixedOriginal =
+      manualHeadLf +
+      `${DISTILL_SECTION_HEADER}\r\n\r\n` +
+      `- 蒸馏条 A：只改目标模块。\r\n` +
+      `- 蒸馏条 B：贴真实单测日志。\r\n\r\n` +
+      manualTailLf;
+    fs.writeFileSync(mixedEolPath, mixedOriginal, "utf8");
+    const mixedList = listDistilledPersonaRules(mixedEolPath, templatePath).rules;
+    assert.equal(mixedList.length, 2);
+
+    const delMixed1 = deleteDistilledPersonaRule(
+      mixedEolPath,
+      mixedList[0].id,
+      templatePath
+    );
+    assert.equal(delMixed1.ok, true);
+    const afterMixed1 = fs.readFileSync(mixedEolPath, "utf8");
+    assert.ok(
+      afterMixed1.startsWith(manualHeadLf),
+      "P2-4: 删除蒸馏条后，小节之前的 LF 手写正文必须逐字节无损"
+    );
+    assert.ok(
+      afterMixed1.endsWith(manualTailLf),
+      "P2-4: 删除蒸馏条后，小节之后的 LF 手写正文必须逐字节无损"
+    );
+
+    const delMixed2 = deleteDistilledPersonaRule(
+      mixedEolPath,
+      delMixed1.rules[0].id,
+      templatePath
+    );
+    assert.equal(delMixed2.ok, true);
+    const afterMixedAll = fs.readFileSync(mixedEolPath, "utf8");
+    assert.equal(
+      afterMixedAll.includes("\r\n"),
+      false,
+      "P2-4: 删空 CRLF 蒸馏小节后，纯 LF 手写正文不得残留任何被改写的 CRLF"
+    );
+    assert.ok(afterMixedAll.startsWith("# 手写头部（纯 LF）\n\n- 手写规则一：永远先查根因。\n"));
+    assert.ok(afterMixedAll.endsWith(manualTailLf));
+  } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 });

@@ -2,6 +2,30 @@
 
 本文件按「新增」「调整与优化」「修复」「移除」四栏记录每个版本的实际变动，未发生的栏目不列出。
 
+## v0.7.1（2026-12-31）
+
+### 新增
+- **画像自蒸馏 12 条硬上限与人工代谢管理（`src/persona.mjs`、`src/gemini.mjs`、`src/server.mjs`、`src/ui/`）**：新增第 10 个工具 `app_manage_persona_rules`（`APP_ONLY`，支持 `list` / `delete`；服务端现共 10 个工具：`open_panel` + 9 个 `APP_ONLY`），并在记忆抽屉新增 **「已提炼 N/12」** 页签，支持人工逐条删旧腾位。硬不变量：仅删末尾 `## 自动提炼习惯规则（本地记忆蒸馏）` 小节内的条目，绝不触碰手写主画像及小节外任何字节（混合换行符原样保留）；达到 **12 条硬上限** 时拒绝追加并提示先删旧条，绝不静默淘汰；蒸馏模型仅返回可选只读 `overlapHint` 重叠提示，绝不自动改写或删除既有规则。
+
+### 调整与优化
+- **闭环雷达精准降噪与首屏复原（`src/transcript.mjs`、`src/context-intel.mjs`、`src/ui/`）**：
+  - 仅在尾端波次存在未恢复错误（或最后一次验证失败）时才标 `⚠ 有报错`，中间波次出错但后续已恢复不再误报；
+  - 纯文档（`.md`/`.txt`/静态资源等）与对话 `scratch/` 临时脚本豁免 `⚠ 未跑测`，仅改动代码/配置文件才检查跑测状态；
+  - 移除宽泛的 `待拍板` / `已改动` 常驻提示，无真事时雷达 `0px` 隐身，把 4 张候选卡完整还给首屏；
+  - 右侧文件预览按钮优先挑出代码/配置文件（即便后面连改多份文档也不顶掉主代码文件），并固定右侧 `↗` 箭头，长路径只截断文件名。
+- **微调栏真·按需展开与状态栏精简短文案（`src/ui/app.mjs`、`src/ui/index.html`）**：微调条常态保持 `0px` 隐身（静默预填默认草稿时不自动摊开），仅在用户主动聚焦输入框、点击选卡、开始打字或存在微调在途/撤回栈时展开；正常绑定本对话时状态栏省略冗余「已绑定本对话」，显示紧凑短文案（如 `基于 step #271 · 4 Hydrogen`），`380px` 窄屏零截断，同时保留 `预览其他对话` / `自动跟随` / `专业润色` / `草稿扩写` 等非默认提示。
+- **旗舰深思模型 `22s` 分模型超时预算与 `4-neon` 同模型备选（`src/gemini.mjs`）**：新增 `resolveAttemptTimeoutMs`，为 `gemini-4-neon` 与 `gemini-4-carbon` 单独放宽超时预算（`low 15s` / `medium 22s` / `high 28s`），常规模型维持 `15s` 快速熔断；同时在 `buildAttemptCascade` 中为 `gemini-4-neon` 补齐同模型 `generateContent` 备选（`interactions → generateContent → 4-hydrogen → ...`）。实测 `gemini-4-neon` 首轮 **`19.30s`** 直出成功（`fallback=false`、`circuitBypassed=false`、二次命中缓存 `3ms`），快轨 `2.23s`，微调 `1.33s`（`70字 → 27字`），消除 15s 线误熔断。
+- **画像自蒸馏上下文防截断（`src/persona.mjs`、`src/gemini.mjs`）**：新增 `buildPersonaContextForDistill`，构造蒸馏上下文时优先完整保留末尾蒸馏小节，超长画像仅折叠手写主画像中段，避免长画像（>4000 字）截断既有蒸馏规则导致重复提炼。
+
+### 修复
+- **修复真实 `transcript.jsonl` 二次编码参数解包、扩展验证命令识别与内部系统文件预览隔离（`src/transcript.mjs`、`src/context-intel.mjs`）**：新增 `unwrapTranscriptArgValue` 解包 Antigravity 日志中二次 JSON 编码的 `tool_calls[].args`（含 `CommandLine`、`Path` 与 `update_steps.steps`）；扩展验证命令识别支持带中间标志的 `uv run`、`npx tsc`、`npm run test:*` 及引号路径可执行程序；将 `.system_generated/` 与对话级 `scratch/` 内部文件一并排除出雷达右侧文件预览按钮。
+- **修复跑测后再改代码误报 `✓ 已验证`（`src/transcript.mjs`）**：在 `extractLatestTurnExecutionSignals` 中，只要先前验证命令后又修改了代码/配置文件即重置 `ranVerifyCommand = false`（恢复提醒 `⚠ 未跑测`），而验证后再改纯文档或 `scratch/` 临时脚本继续保持 `✓ 已验证`。
+- **修复记忆脏样本入库与命中率失真（`src/memory.mjs`、`src/gemini.mjs`、`src/server.mjs`）**：
+  - 统一剥离开头 `@[Quote] ` 引用前缀（支持嵌套重复），过滤裸斜杠命令（如 `/clear`）与外部粘贴配置样板，阻止噪音写入 `style_memory.jsonl`；
+  - 6 键常用语键盘直发或填入原词直接发送（未修改、未钉选）跳过记录 `self_written`，不再拉低命中率；
+  - 改进 `classifyOutcomeAgainstCandidates`：短确认句（如 `拖进去了。`、`Proceed!`、`按方案 B 落地`）精准归入 `edited_hit`，同时通过首分句限定与否定极性校验（排除 `要不要` / `是不是` 等正反问句）拦截 `不行！`、`不要改`、`no.`、`stop` 等反义短回复误判命中。
+- **修复抽屉删旧/追加并发竞态与混合换行破坏（`src/ui/app.mjs`、`src/persona.mjs`）**：删除已提炼规则在途时切换抽屉页签不再被旧列表请求覆盖；追加规则在途时锁定 `Escape` 关闭与删旧按钮；`appendPersonaRules` 与 `deleteDistilledPersonaRule` 按逐行原样保留混合换行符，小节外正文保持逐字节不变。
+
 ## v0.7.0（2026-12-31）
 
 ### 新增

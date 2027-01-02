@@ -176,15 +176,15 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
-      font-size: 11px;
+      gap: 5px;
+      font-size: 10.5px;
       color: var(--text-secondary);
     }
 
     .status-left {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 5px;
       min-width: 0;
       flex: 1;
     }
@@ -242,7 +242,7 @@
     .status-right {
       display: flex;
       align-items: center;
-      gap: 7px;
+      gap: 5px;
       flex-shrink: 0;
     }
 
@@ -250,11 +250,11 @@
       position: relative;
       display: inline-flex;
       align-items: center;
-      gap: 4px;
+      gap: 3px;
       font-family: inherit;
       font-size: 10.5px;
       font-variant-numeric: tabular-nums;
-      padding: 1px 6px;
+      padding: 1px 5px;
       border-radius: 999px;
       border: 1px solid var(--border-primary);
       background: var(--bg-secondary);
@@ -299,7 +299,7 @@
     }
 
     .memory-drawer.open.distill-mode {
-      max-height: min(228px, 36vh);
+      max-height: min(244px, 37vh);
     }
 
     .memory-drawer-bar {
@@ -389,6 +389,55 @@
       cursor: pointer;
     }
 
+    .memory-tabs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .memory-tabs[hidden] {
+      display: none;
+    }
+
+    .memory-tab {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 22px;
+      padding: 0 8px;
+      border-radius: 5px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      line-height: 1;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: border-color 0.12s, color 0.12s, background 0.12s;
+    }
+
+    .memory-tab:hover {
+      color: var(--text-primary);
+      background: var(--bg-tertiary);
+    }
+
+    .memory-tab.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .memory-tab.at-cap:not(.active) {
+      border-color: var(--warn-border);
+      background: var(--warn-bg);
+      color: var(--warn-badge-text);
+    }
+
     .memory-list {
       display: flex;
       flex-direction: column;
@@ -396,10 +445,63 @@
       overflow-y: auto;
       scrollbar-width: thin;
       min-height: 0;
+      flex: 1;
     }
 
     .memory-list[hidden] {
       display: none;
+    }
+
+    .persona-rules-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-height: 0;
+      flex: 1;
+      overflow: hidden;
+    }
+
+    .persona-rules-panel[hidden] {
+      display: none;
+    }
+
+    .persona-rules-note {
+      font-size: 10px;
+      color: var(--text-secondary);
+      line-height: 1.3;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      flex-shrink: 0;
+    }
+
+    .persona-rules-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      overflow-y: auto;
+      scrollbar-width: thin;
+      min-height: 0;
+      flex: 1;
+    }
+
+    .persona-rule-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+      padding: 5px 6px;
+      border-radius: 6px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-primary);
+      font-size: 11px;
+      line-height: 1.38;
+    }
+
+    .persona-rule-text {
+      flex: 1;
+      min-width: 0;
+      color: var(--text-primary);
+      word-break: break-word;
     }
 
     .distill-panel {
@@ -489,14 +591,28 @@
       word-break: break-word;
     }
 
+    .distill-overlap {
+      font-size: 10px;
+      color: var(--warning);
+      line-height: 1.32;
+      word-break: break-word;
+    }
+
     .distill-footer {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding-top: 5px;
+      border-top: 1px solid var(--border-primary);
+      flex-shrink: 0;
+    }
+
+    .distill-meta-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 6px;
-      padding-top: 5px;
-      border-top: 1px solid var(--border-primary);
-      flex-shrink: 0;
+      min-width: 0;
     }
 
     .distill-meta {
@@ -504,14 +620,32 @@
       color: var(--text-secondary);
       font-variant-numeric: tabular-nums;
       min-width: 0;
+      flex: 1;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
     }
 
+    .distill-meta.warn {
+      color: var(--warning);
+      font-weight: 500;
+    }
+
+    .link-btn.distill-goto-btn {
+      font-size: 10.5px;
+      color: var(--accent);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .link-btn.distill-goto-btn[hidden] {
+      display: none;
+    }
+
     .distill-footer-actions {
       display: flex;
       align-items: center;
+      justify-content: flex-end;
       gap: 6px;
       flex-shrink: 0;
     }
@@ -578,6 +712,10 @@
       color: var(--text-secondary);
       padding: 6px 2px;
       text-align: center;
+    }
+
+    .memory-empty.error {
+      color: var(--danger);
     }
 
     .upgrade-banner {
@@ -727,8 +865,11 @@
     }
 
     .radar-file-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
       flex-shrink: 0;
-      max-width: 122px;
+      max-width: 132px;
       height: 20px;
       padding: 0 6px;
       border-radius: 5px;
@@ -739,10 +880,19 @@
       font-size: 10.5px;
       line-height: 1;
       cursor: pointer;
-      white-space: nowrap;
+      transition: border-color 0.12s, color 0.12s, background 0.12s;
+    }
+
+    .radar-file-name {
+      min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
-      transition: border-color 0.12s, color 0.12s, background 0.12s;
+      white-space: nowrap;
+    }
+
+    .radar-file-arrow {
+      flex-shrink: 0;
+      line-height: 1;
     }
 
     .radar-file-btn:hover {
@@ -761,7 +911,7 @@
       padding: 0;
       color: var(--text-secondary);
       font-family: inherit;
-      font-size: 11px;
+      font-size: 10.5px;
       cursor: pointer;
       text-decoration: underline;
       text-underline-offset: 2px;
@@ -770,6 +920,11 @@
 
     .link-btn:hover {
       color: var(--accent);
+    }
+
+    .link-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
     }
 
     .candidates-area {
@@ -1295,11 +1450,22 @@
           <button id="btn-close-memory" class="link-btn" type="button">收起</button>
         </div>
       </div>
+      <div id="memory-tabs" class="memory-tabs" role="tablist" aria-label="记忆抽屉视图">
+        <button id="tab-mem-samples" class="memory-tab active" type="button" role="tab" aria-selected="true">记忆样本</button>
+        <button id="tab-persona-rules" class="memory-tab" type="button" role="tab" aria-selected="false">已提炼 0/12</button>
+      </div>
       <div id="memory-list" class="memory-list"></div>
+      <div id="persona-rules-panel" class="persona-rules-panel" hidden aria-label="已提炼习惯规则管理">
+        <div class="persona-rules-note">仅管理末尾蒸馏小节，绝不触碰手写主画像</div>
+        <div id="persona-rules-list" class="persona-rules-list"></div>
+      </div>
       <div id="distill-panel" class="distill-panel" hidden aria-label="习惯规则自蒸馏审查">
         <div id="distill-body" class="distill-body"></div>
         <div class="distill-footer">
-          <span id="distill-meta" class="distill-meta"></span>
+          <div class="distill-meta-row">
+            <span id="distill-meta" class="distill-meta"></span>
+            <button id="btn-goto-persona-rules" class="link-btn distill-goto-btn" type="button" hidden title="切换到「已提炼」页签删除旧规则腾位">去删旧 →</button>
+          </div>
           <div class="distill-footer-actions">
             <button id="btn-distill-back" class="mini-btn" type="button">返回列表</button>
             <button id="btn-apply-distill" class="mini-btn primary" type="button" disabled>追加到画像</button>
